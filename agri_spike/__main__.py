@@ -1,0 +1,184 @@
+"""Command line: python -m agri_spike <command>"""
+from __future__ import annotations
+
+import argparse
+import logging
+from dataclasses import replace
+from pathlib import Path
+
+import pandas as pd
+
+from . import agents, data_sources as ds, features as ft, pipeline as pl, report, synthetic
+from .config import Config
+
+log = logging.getLogger("agri_spike")
+
+
+def _build(args, cfg: Config):
+    weather_daily = articles = context = None
+    reference = None
+    if args.synthetic:
+        prices, weather_daily, articles = synthetic.generate(seed=cfg.seed, signal=not args.no_signal)
+    else:
+        if not args.prices:
+            raise SystemExit("Pass --prices <CEDA csv>, or --synthetic for a demonstration run.")
+        prices = ds.load_prices_csv(args.prices)
+        if args.weather:
+            weather_daily = pd.read_csv(args.weather, parse_dates=["date"])
+        if args.news:
+            articles = ds.load_articles_csv(args.news)
+        if args.reference:
+            reference = pd.read_csv(args.reference, parse_dates=["date"])
+        for name, value in (("--weather", args.weather), ("--news", args.news)):
+            if not value:
+                log.warning("%s not given: the ablations that need it are skipped", name)
+
+    weekly = ds.weekly_prices(prices, cfg.ffill_limit_weeks)
+    weather = ds.weekly_weather(weather_daily) if weather_daily is not None else None
+    news = ds.weekly_news(articles) if articles is not None else None
+    if args.pink_sheet:
+        context = ds.weekly_context(ds.load_pink_sheet(args.pink_sheet), weekly["week"])
+
+    frame = ft.build_features(weekly, weather, news, context, cfg)
+    crosscheck = ds.crosscheck_prices(weekly, reference) if reference is not None else None
+
+    backend, mode = None, "rule-based"
+    if args.llm:
+        from .llm import AnthropicBackend, CachedBackend
+
+        backend = CachedBackend(AnthropicBackend(model=args.llm_model), Path(args.out) / "llm_cache", args.llm_model)
+        mode = f"LLM ({args.llm_model}) on up to {cfg.llm_max_calls} calls, rule-based otherwise"
+    if news is not None:
+        frame = agents.build_agent_features(frame, backend, cfg.llm_max_calls, cfg.seed)
+        if backend is not None:
+            log.info("LLM calls: %d new, %d cached, %d failed", backend.misses, backend.hits, backend.failures)
+
+    # Rows before the study window only warm up rolling features and z-scores.
+    frame = frame[(frame["week"] >= cfg.start) & ~frame["long_gap"]].reset_index(drop=True)
+    return frame, weekly, crosscheck, mode
+
+
+def cmd_run(args) -> None:
+    cfg = Config(label_rule=args.rule, seed=args.seed, llm_max_calls=args.llm_max_calls)
+    if args.quick:
+        cfg = replace(cfg, bootstrap_samples=50, sensitivity_rules=(args.rule, "percentile") if args.rule != "percentile" else ("percentile",))
+    frame, weekly, crosscheck, mode = _build(args, cfg)
+    log.info("feature table: %d rows, %s to %s", len(frame), frame["week"].min().date(), frame["week"].max().date())
+
+    counts = pl.label_counts(frame, cfg)
+    all_preds, all_models, notes = [], [], []
+    for rule in dict.fromkeys((cfg.label_rule, *cfg.sensitivity_rules)):
+        log.info("running rule: %s", rule)
+        preds, models, rule_notes = pl.run_rule(frame, rule, counts, cfg)
+        all_preds.append(preds)
+        all_models.append(models)
+        notes += rule_notes
+    preds = pd.concat(all_preds, ignore_index=True)
+    models = pd.concat(all_models, ignore_index=True)
+    if preds.empty:
+        raise SystemExit("No fold could be evaluated. Check data coverage against the split years.")
+
+    primary = preds[preds["rule"] == cfg.label_rule]
+    metrics = pl.metrics_table(primary, cfg, ci_rule=cfg.label_rule)
+    sets_present = [s for s in ("multi_agent", "no_agent", "price_weather", "price_only") if s in set(primary["feature_set"])]
+    coverage_set = sets_present[0]
+    eval_preds = primary[(primary["feature_set"] == coverage_set) & (primary["split"] == "test")]
+
+    sens = pl.metrics_table(preds[(preds["feature_set"] == coverage_set) & (preds["split"] == "test")], cfg)
+    sens = sens[["rule", "horizon", "rows", "positives", "episodes", "base_rate", "pr_auc", "recall_at_far", "precision", "recall"]]
+
+    rows = []
+    known = eval_preds[eval_preds["y"].notna()]
+    for (commodity, k), g in known.groupby(["commodity", "horizon"]):
+        rows.append({"commodity": commodity, "horizon": k,
+                     **{key: v for key, v in pl.score_predictions(g, cfg.false_alarm_rate).items()
+                        if key in ("rows", "positives", "episodes", "pr_auc", "recall_at_far", "precision", "recall")}})
+
+    results = {
+        "positive_counts": counts, "metrics": metrics, "sensitivity": sens, "models": models, "predictions": primary,
+        "per_commodity": pd.DataFrame(rows), "coverage": pl.coverage_table(eval_preds, cfg),
+        "joint_coverage": pl.joint_coverage(eval_preds, cfg), "alert_grades": pl.alert_table(eval_preds),
+        "coverage_log": weekly, "crosscheck": crosscheck, "notes": notes, "coverage_set": coverage_set,
+        "agent_mode": mode,
+        "alerts": pl.latest_alerts(frame, cfg.label_rule, counts, models[models["rule"] == cfg.label_rule], coverage_set, cfg),
+        "regimes": None if args.synthetic else report.regime_annotations(primary[primary["feature_set"] == coverage_set]),
+    }
+    out = Path(args.out)
+    report.write_outputs(out, results, args.synthetic, cfg)
+    print(f"Report written to {out / 'report.md'}")
+
+
+def cmd_fetch_weather(args) -> None:
+    daily = ds.fetch_weather(args.start, args.end, Path(args.out).parent / "weather_cache")
+    Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+    daily.to_csv(args.out, index=False)
+    print(f"{len(daily)} rows written to {args.out}")
+
+
+def cmd_fetch_news(args) -> None:
+    Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+    articles = ds.fetch_gkg_sampled(args.start, args.end, args.out, every_hours=args.every_hours)
+    print(f"{len(articles)} articles in {args.out}")
+
+
+def cmd_news_sql(args) -> None:
+    print(ds.gkg_bigquery_sql(args.start, args.end))
+
+
+def cmd_convert_gkg(args) -> None:
+    articles = ds.load_gkg_export(args.export)
+    articles.to_csv(args.out, index=False)
+    print(f"{len(articles)} articles written to {args.out}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="agri_spike", description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    run = sub.add_parser("run", help="Run the full pipeline and write a report")
+    run.add_argument("--synthetic", action="store_true", help="Use generated data (demonstration only)")
+    run.add_argument("--no-signal", action="store_true", help="With --synthetic: remove the planted signal")
+    run.add_argument("--prices", help="CEDA/AgMarkNet daily price CSV")
+    run.add_argument("--weather", help="Daily weather CSV from fetch-weather")
+    run.add_argument("--news", help="Articles CSV from fetch-news or convert-gkg")
+    run.add_argument("--reference", help="Reference price CSV for the cross-check: date, commodity, price")
+    run.add_argument("--pink-sheet", help="World Bank Pink Sheet file or URL")
+    run.add_argument("--rule", default="either", choices=["threshold", "percentile", "either"])
+    run.add_argument("--llm", action="store_true", help="Use Claude for agent reasoning (paid, needs credentials)")
+    run.add_argument("--llm-model", default="claude-opus-5-5")
+    run.add_argument("--llm-max-calls", type=int, default=200)
+    run.add_argument("--seed", type=int, default=42)
+    run.add_argument("--quick", action="store_true", help="Fewer bootstrap samples and rules")
+    run.add_argument("--out", default="outputs/run")
+    run.set_defaults(func=cmd_run)
+
+    weather = sub.add_parser("fetch-weather", help="Download Open-Meteo weather for the producing regions")
+    weather.add_argument("--start", default="2005-01-01")
+    weather.add_argument("--end", default=str((pd.Timestamp.today() - pd.Timedelta(days=7)).date()))
+    weather.add_argument("--out", default="data/weather_daily.csv")
+    weather.set_defaults(func=cmd_fetch_weather)
+
+    news = sub.add_parser("fetch-news", help="Download a time sample of raw GDELT GKG files")
+    news.add_argument("--start", default="2015-02-18")
+    news.add_argument("--end", default=str(pd.Timestamp.today().date()))
+    news.add_argument("--every-hours", type=int, default=6)
+    news.add_argument("--out", default="data/gkg_articles.csv")
+    news.set_defaults(func=cmd_fetch_news)
+
+    sql = sub.add_parser("news-sql", help="Print the BigQuery query for the full GDELT GKG")
+    sql.add_argument("--start", default="2015-02-18")
+    sql.add_argument("--end", default=str(pd.Timestamp.today().date()))
+    sql.set_defaults(func=cmd_news_sql)
+
+    convert = sub.add_parser("convert-gkg", help="Turn a BigQuery export into the articles CSV")
+    convert.add_argument("export")
+    convert.add_argument("--out", default="data/gkg_articles.csv")
+    convert.set_defaults(func=cmd_convert_gkg)
+
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

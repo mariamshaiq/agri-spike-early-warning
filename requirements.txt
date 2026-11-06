@@ -1,0 +1,18 @@
+# Core
+numpy>=2.0
+pandas>=2.2
+scikit-learn>=1.5
+matplotlib>=3.9
+requests>=2.32
+openpyxl>=3.1      # World Bank Pink Sheet
+pytest>=8.0
+
+# Optional: LLM agent reasoning (--llm)
+# anthropic>=1.0
+
+# Optional: FinBERT headline sentiment (large download, pulls in PyTorch)
+# transformers>=4.40
+# torch>=2.2
+
+# Optional: running the GDELT query directly from Python
+# google-cloud-bigquery>=3.20
