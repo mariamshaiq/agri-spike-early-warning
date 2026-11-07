@@ -48,13 +48,13 @@ def _build(args, cfg: Config):
 
         backend = CachedBackend(AnthropicBackend(model=args.llm_model), Path(args.out) / "llm_cache", args.llm_model)
         mode = f"LLM ({args.llm_model}) on up to {cfg.llm_max_calls} calls, rule-based otherwise"
+    # Rows before the study window only warm up rolling features and z-scores.
+    # Filtering first also keeps the LLM budget from being spent on them.
+    frame = frame[(frame["week"] >= cfg.start) & ~frame["long_gap"]].reset_index(drop=True)
     if news is not None:
         frame = agents.build_agent_features(frame, backend, cfg.llm_max_calls, cfg.seed)
         if backend is not None:
             log.info("LLM calls: %d new, %d cached, %d failed", backend.misses, backend.hits, backend.failures)
-
-    # Rows before the study window only warm up rolling features and z-scores.
-    frame = frame[(frame["week"] >= cfg.start) & ~frame["long_gap"]].reset_index(drop=True)
     return frame, weekly, crosscheck, mode
 
 
@@ -121,6 +121,19 @@ def cmd_fetch_news(args) -> None:
     print(f"{len(articles)} articles in {args.out}")
 
 
+def cmd_enrich_news(args) -> None:
+    if not (args.finbert or args.topics):
+        raise SystemExit("Pass --finbert, --topics N, or both.")
+    articles = ds.load_articles_csv(args.news)
+    if args.finbert:
+        articles = ds.add_finbert_sentiment(articles)
+    if args.topics:
+        articles = ds.add_topics(articles, args.fit_before, n_topics=args.topics)
+    Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+    articles.to_csv(args.out, index=False)
+    print(f"{len(articles)} articles written to {args.out}")
+
+
 def cmd_news_sql(args) -> None:
     print(ds.gkg_bigquery_sql(args.start, args.end))
 
@@ -142,7 +155,7 @@ def main() -> None:
     run.add_argument("--weather", help="Daily weather CSV from fetch-weather")
     run.add_argument("--news", help="Articles CSV from fetch-news or convert-gkg")
     run.add_argument("--reference", help="Reference price CSV for the cross-check: date, commodity, price")
-    run.add_argument("--pink-sheet", help="World Bank Pink Sheet file or URL")
+    run.add_argument("--pink-sheet", help="World Bank Pink Sheet file or URL, or 'latest' to look up the current file")
     run.add_argument("--rule", default="either", choices=["threshold", "percentile", "either"])
     run.add_argument("--llm", action="store_true", help="Use Claude for agent reasoning (paid, needs credentials)")
     run.add_argument("--llm-model", default="claude-opus-5-5")
@@ -164,6 +177,14 @@ def main() -> None:
     news.add_argument("--every-hours", type=int, default=6)
     news.add_argument("--out", default="data/gkg_articles.csv")
     news.set_defaults(func=cmd_fetch_news)
+
+    enrich = sub.add_parser("enrich-news", help="Add FinBERT sentiment and BERTopic topics to an articles CSV")
+    enrich.add_argument("--news", default="data/gkg_articles.csv")
+    enrich.add_argument("--finbert", action="store_true")
+    enrich.add_argument("--topics", type=int, default=0, help="Number of topics; 0 skips BERTopic")
+    enrich.add_argument("--fit-before", default="2023-01-01", help="Fit topics only on titles before this date")
+    enrich.add_argument("--out", default="data/gkg_articles_enriched.csv")
+    enrich.set_defaults(func=cmd_enrich_news)
 
     sql = sub.add_parser("news-sql", help="Print the BigQuery query for the full GDELT GKG")
     sql.add_argument("--start", default="2015-02-18")

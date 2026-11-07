@@ -36,7 +36,11 @@ Takes about 2 minutes (`--quick` is faster). Synthetic results only show that th
      python -m agri_spike news-sql
      python -m agri_spike convert-gkg export.csv
      ```
-4. Run the pipeline:
+4. Optionally, add FinBERT sentiment and BERTopic topics. This needs the optional packages in `requirements.txt` and downloads the models once. Topics are fit only on titles before `--fit-before`, so later events can't leak into them. Then pass the new file to `--news`:
+   ```bash
+   python -m agri_spike enrich-news --finbert --topics 10 --fit-before 2023-01-01
+   ```
+5. Run the pipeline:
    ```bash
    python -m agri_spike run --prices data/ceda_prices.csv --weather data/weather_daily.csv --news data/gkg_articles.csv --out outputs/real
    ```
@@ -45,7 +49,7 @@ Optional flags:
 
 | Flag | Purpose |
 |---|---|
-| `--pink-sheet FILE_OR_URL` | World Bank rice and wheat context. Use a current file: the built-in URL was last updated in January 2025, and values older than 75 days are treated as missing |
+| `--pink-sheet latest` | World Bank rice and wheat context. `latest` looks up the current file on the World Bank page; a path or URL also works. Values older than 75 days are treated as missing |
 | `--reference FILE` | Price cross-check, for example DCA retail. Columns: `date, commodity, price` |
 | `--llm` | Claude for agent reasoning. Paid; needs `pip install anthropic` and credentials. Capped by `--llm-max-calls`, cached in `<out>/llm_cache` |
 | `--rule threshold\|percentile\|either` | Primary spike rule |
@@ -79,5 +83,7 @@ Optional flags:
 
 - **Rule-based agents do not test the research question.** They restate features the classifier already has, so comparing `multi_agent` with `no_agent` means something only with `--llm`.
 - **With `--llm`, only a sample of weeks uses the LLM,** which limits how much of the comparison reflects it. Raise `--llm-max-calls` for final results.
-- **BERTopic is not implemented.** FinBERT exists as `data_sources.add_finbert_sentiment` but is not connected to the command line.
+- **Use BigQuery for final results, not sampled GDELT.** A real test on July 2022 to December 2023, scanning every 12 hours, read 1,093 files in 38 minutes and kept only 299 articles, so most commodity-weeks had one article or none. That is too few for the agents' two-source corroboration check. The sampled route suits trying the pipeline out.
+- **Event flags come from titles and URLs,** using keywords. On real headlines they also caught stories about other countries (a drought in Indonesia, floods in China) and politics ("Rice war in Karnataka"). Check a sample on your data (Sec 7).
+- **Never run for real:** live Claude calls, the BigQuery query, the AgMarkNet live feed and a real CEDA file. All four need your own account or key. See `tests/test_real_world_inputs.py` for what is checked offline.
 - **Weekly prices can shift when the mix of reporting mandis changes,** independent of any real price move. `coverage_log.csv` records coverage so this can be inspected.

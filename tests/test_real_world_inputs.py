@@ -1,0 +1,193 @@
+"""Checks using real-world text and formats, including the real Anthropic SDK offline."""
+import json
+import re
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from agri_spike import agents, data_sources as ds, features as ft, llm
+
+
+def _gkg(title, url="https://x.in/a", themes="", tone="-3.5,1,2"):
+    return {"SourceCommonName": "x.in", "DocumentIdentifier": url, "V2Themes": themes,
+            "V2Locations": "1#India#IN#IN##", "V2Tone": tone, "DATE": "20231208120000",
+            "Extras": f"<PAGE_TITLE>{title}</PAGE_TITLE>"}
+
+
+# Headlines below are from the real GDELT files for 8 December 2023.
+@pytest.mark.parametrize("title", [
+    "onion prices: Govt bans onion exports till March 31, 2024 due to price surge",
+    "India prohibits onion exports till March 2024",
+    "First it was wheat, then rice, now onions are on India's restricted export list",
+])
+def test_real_export_ban_headlines_are_tagged(title):
+    out = ds.articles_from_gkg(pd.DataFrame([_gkg(title)]))
+    assert not out.empty and out["event_export_ban"].eq(1).all()
+
+
+@pytest.mark.parametrize("title", [
+    "India allows Non-Basmati rice exports to another 5 countries",
+    "India lifts ban rice export to seven countries including Cameroon",
+    "Urban onion export market grows",
+])
+def test_non_ban_export_stories_are_not_tagged(title):
+    out = ds.articles_from_gkg(pd.DataFrame([_gkg(title)]))
+    assert out["event_export_ban"].eq(0).all()
+
+
+def test_themes_do_not_set_event_flags():
+    out = ds.articles_from_gkg(pd.DataFrame([
+        _gkg("Scientists develop wheat variety with higher crop yield", themes="ARMEDCONFLICT;NATURAL_DISASTER_FLOOD;")]))
+    assert out["event_conflict"].eq(0).all() and out["event_flood"].eq(0).all()
+
+
+def test_ceda_portal_field_names_are_recognised(tmp_path):
+    path = tmp_path / "ceda.csv"
+    pd.DataFrame({"t": ["2024-01-01", "2024-01-02"], "commodity_name": ["Onion", "Onion"],
+                  "state_name": ["Maharashtra"] * 2, "district_name": ["Nashik"] * 2,
+                  "p_modal": [2000, 2100], "p_min": [1800, 1900], "p_max": [2200, 2300], "qty": [50, 60]}).to_csv(path, index=False)
+    out = ds.load_prices_csv(path)
+    assert len(out) == 2 and out["market"].iloc[0] == "Maharashtra/Nashik"
+    assert out["arrivals"].tolist() == [50, 60] and out["modal_price"].tolist() == [2000, 2100]
+
+
+def test_agmarknet_response_is_parsed(monkeypatch):
+    """Uses the OGD field names and day-first dates. Not a substitute for a live call."""
+    class Response:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"records": [{"state": "Maharashtra", "district": "Nashik", "market": "Lasalgaon", "commodity": "Onion",
+                                 "variety": "Red", "grade": "FAQ", "arrival_date": "13/03/2026", "min_price": "1000",
+                                 "max_price": "1500", "modal_price": "1300"}]}
+    captured = {}
+
+    def fake_get(url, params, timeout):
+        captured.update(params)
+        return Response()
+    monkeypatch.setattr(ds.requests, "get", fake_get)
+    out = ds.fetch_agmarknet_live("key", "onion")
+    assert captured["filters[commodity]"] == "Onion"
+    assert out["date"].iloc[0] == pd.Timestamp("2026-03-13") and out["modal_price"].iloc[0] == 1300
+
+
+def test_bigquery_regexes_find_the_right_rows():
+    """Runs the query's patterns here. Confirms the patterns, not the query on BigQuery."""
+    sql = ds.gkg_bigquery_sql("2023-01-01", "2023-12-31")
+    patterns = re.findall(r"r'([^']+)'", sql)
+    assert len(patterns) == 2 and "TIMESTAMP('2023-12-31')" in sql
+    url, title = (re.compile(p) for p in patterns)
+    assert url.search("https://x.in/onion-prices-rise") and url.search("https://x.in/news/wheat")
+    assert not url.search("https://x.in/price-of-gold") and not url.search("https://x.in/enterprise")
+    assert title.search("<page_title>govt bans onion exports</page_title>")
+    assert title.search("<page_title>wheat crop hit</page_title>")
+    assert not title.search("<page_title>gold price up</page_title><x>rice</x>")
+
+
+def test_gkg_export_roundtrip(tmp_path):
+    path = tmp_path / "export.csv"
+    pd.DataFrame([_gkg("India prohibits onion exports till March 2024")]).to_csv(path, index=False)
+    out = ds.load_gkg_export(path)
+    assert out["commodity"].tolist() == ["onion"] and out["event_export_ban"].iloc[0] == 1
+
+
+def test_topics_become_zero_filled_features():
+    articles = pd.DataFrame({
+        "date": pd.to_datetime(["2024-01-01", "2024-01-02", "2024-01-09"]), "commodity": "onion", "source": ["a", "b", "c"],
+        "tone": [1.0, 2.0, 3.0], "title": ["x", "y", "z"], "topic": [0, 1, -1],
+        **{f"event_{e}": 0 for e in ds.EVENTS}})
+    news = ds.weekly_news(articles)
+    assert {"topic_0", "topic_1"} <= set(news.columns) and "topic_-1" not in news.columns
+    assert news.iloc[0]["topic_0"] == pytest.approx(0.5)
+    weekly = pd.DataFrame({"week": pd.date_range("2024-01-07", periods=4, freq="W-SUN"), "commodity": "onion",
+                           "price": [10.0, 11.0, 12.0, 13.0], "n_mandis": 1, "n_records": 1, "arrival_share": 1.0,
+                           "forward_filled": False, "long_gap": False})
+    frame = ft.build_features(weekly, None, news)
+    assert frame["topic_0"].iloc[-1] == 0
+    assert "topic_0" in ft.feature_sets(frame)["no_agent"]
+
+
+def test_topics_refuse_a_too_small_corpus():
+    pytest.importorskip("bertopic")
+    articles = pd.DataFrame({"date": pd.to_datetime(["2020-01-01"]), "title": ["only one"]})
+    with pytest.raises(ValueError, match="usable titles"):
+        ds.add_topics(articles, "2023-01-01")
+
+
+# --- the real SDK against a local stand-in server -----------------------------
+
+class _Stub(BaseHTTPRequestHandler):
+    reply = None
+    requests_seen: list = []
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        _Stub.requests_seen.append({"path": self.path, "beta": self.headers.get("anthropic-beta"), "body": body})
+        data = json.dumps(_Stub.reply).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def stub_api(monkeypatch):
+    pytest.importorskip("anthropic")
+    server = HTTPServer(("127.0.0.1", 0), _Stub)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    _Stub.requests_seen = []
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key-not-real")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", f"http://127.0.0.1:{server.server_port}")
+    yield _Stub
+    server.shutdown()
+
+
+def _message(text, stop_reason="end_turn"):
+    return {"id": "msg_1", "type": "message", "role": "assistant", "model": "claude-opus-5-5",
+            "content": [{"type": "text", "text": text}], "stop_reason": stop_reason, "stop_sequence": None,
+            "usage": {"input_tokens": 1, "output_tokens": 1}}
+
+
+def test_backend_through_real_sdk(stub_api):
+    verdict = {"risk_score": 0.8, "confidence": 0.5, "rationale": "two sources agree", "discounted_claims": []}
+    stub_api.reply = _message(json.dumps(verdict))
+    backend = llm.AnthropicBackend()
+    assert backend.complete_json("sys", "user", llm.VERDICT_SCHEMA) == verdict
+
+    sent = stub_api.requests_seen[0]
+    assert sent["path"].startswith("/v1/messages")
+    assert "server-side-fallback-2026-07-01" in sent["beta"]
+    assert sent["body"]["model"] == "claude-opus-5-5" and sent["body"]["fallbacks"] == "default"
+    assert sent["body"]["output_config"]["format"]["schema"] == llm.VERDICT_SCHEMA
+    assert sent["body"]["system"] == "sys"
+
+
+def test_agents_end_to_end_through_real_sdk(stub_api, tmp_path):
+    stub_api.reply = _message(json.dumps({"risk_score": 0.9, "confidence": 1, "rationale": "drought confirmed by rain data",
+                                          "discounted_claims": []}))
+    row = {"commodity": "onion", "week": pd.Timestamp("2024-06-02"), "ret_4w": 0.0, "ret_4w_z": 0.0, "vol_4_z": 0.0,
+           "rain_anom_4w_z": -3.0, "tmax_anom_z": 2.0, "article_count": 5, "tone_z": -1.0, "article_surge": 1.0,
+           "headlines": "Drought hits onion crop", **{f"event_{e}_sources": 0 for e in ds.EVENTS}, "event_drought_sources": 2}
+    backend = llm.CachedBackend(llm.AnthropicBackend(), tmp_path)
+    out = agents.build_agent_features(pd.DataFrame([row]), backend, max_calls=2)
+    assert out["llm_used"].iloc[0] and out["agent_risk"].iloc[0] == 0.9
+    assert "rain data" in out["rationale"].iloc[0]
+    assert len(stub_api.requests_seen) == 2
+    agents.build_agent_features(pd.DataFrame([row]), backend, max_calls=2)
+    assert len(stub_api.requests_seen) == 2 and backend.hits == 2  # replayed from cache
+    user_text = stub_api.requests_seen[0]["body"]["messages"][0]["content"]
+    assert "2024" not in user_text and "Drought hits onion crop" in user_text
+
+
+def test_refusal_through_real_sdk_falls_back_to_rules(stub_api):
+    stub_api.reply = _message("", stop_reason="refusal")
+    assert llm.AnthropicBackend().complete_json("s", "u", llm.VERDICT_SCHEMA) is None

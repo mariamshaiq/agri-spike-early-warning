@@ -10,9 +10,10 @@ pytest>=8.0
 # Optional: LLM agent reasoning (--llm)
 # anthropic>=1.0
 
-# Optional: FinBERT headline sentiment (large download, pulls in PyTorch)
+# Optional: FinBERT sentiment and BERTopic topics (large download, pulls in PyTorch)
 # transformers>=4.40
 # torch>=2.2
+# bertopic>=0.16
 
 # Optional: running the GDELT query directly from Python
 # google-cloud-bigquery>=3.20

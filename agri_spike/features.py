@@ -27,6 +27,10 @@ SINGLE_AGENT_FEATURES = ["single_risk"]
 COMMODITY_DUMMIES = [f"is_{c}" for c in COMMODITIES]
 
 
+def _topic_columns(df: pd.DataFrame) -> list[str]:
+    return [c for c in df.columns if c.startswith("topic_")]
+
+
 def causal_z(s: pd.Series, min_periods: int = 26) -> pd.Series:
     """Z-score against the commodity's own past, excluding the current week."""
     past = s.shift(1).expanding(min_periods=min_periods)
@@ -81,7 +85,7 @@ def build_features(weekly_price: pd.DataFrame, weather: pd.DataFrame | None = No
         # Before it, the count is unknown and stays NaN.
         in_window = df["week"] >= news["week"].min()
         count_cols = ["article_count", "n_sources"] + [f"event_{e}" for e in EVENTS] + \
-                     [f"event_{e}_sources" for e in EVENTS]
+                     [f"event_{e}_sources" for e in EVENTS] + _topic_columns(df)
         for col in count_cols:
             df.loc[in_window & df[col].isna(), col] = 0
         df["log_articles"] = np.log1p(df["article_count"])
@@ -111,7 +115,7 @@ def feature_sets(df: pd.DataFrame) -> dict[str, list[str]]:
     if all(c in df for c in CONTEXT_FEATURES):
         current = current + CONTEXT_FEATURES
     if "article_count" in df:
-        news = NEWS_BASE + (["avg_sentiment"] if "avg_sentiment" in df else [])
+        news = NEWS_BASE + (["avg_sentiment"] if "avg_sentiment" in df else []) + _topic_columns(df)
         current = current + news
         sets["no_agent"] = current
         if "agent_risk" in df:

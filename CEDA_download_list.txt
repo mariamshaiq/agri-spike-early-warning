@@ -1,0 +1,73 @@
+CEDA DATA DOWNLOAD LIST - Agri Spike Early Warning project
+==========================================================
+
+Website: https://agmarknet.ceda.ashoka.edu.in  (log in with email + one-time code)
+Open the "Download Data" button (bottom left of the page).
+
+RULES FOR EVERY FILE
+- Data type: Price
+- The site allows max 1 year AND max 1,000 rows per file, so we use 4-month files.
+- Dates are MONTH/DAY/YEAR.
+- Set the END DATE first, then the START DATE (the site rejects a start after the end).
+- Save every file into:  C:\Agentic AI\Project\data
+- Rename each file exactly as listed below.
+- Data ends on 30 Oct 2025, so the last file ends 10/30/2025.
+
+
+PART A - ONION  (needed first)
+Vegetables and Spices -> Onion -> Maharashtra -> Nashik
+
+[ ] 01/01/2018 - 04/30/2018   onion_NSK_2018_1.csv
+[ ] 05/01/2018 - 08/31/2018   onion_NSK_2018_2.csv
+[ ] 09/01/2018 - 12/31/2018   onion_NSK_2018_3.csv
+[ ] 01/01/2019 - 04/30/2019   onion_NSK_2019_1.csv
+[ ] 05/01/2019 - 08/31/2019   onion_NSK_2019_2.csv
+[ ] 09/01/2019 - 12/31/2019   onion_NSK_2019_3.csv
+[ ] 01/01/2020 - 04/30/2020   onion_NSK_2020_1.csv
+[ ] 05/01/2020 - 08/31/2020   onion_NSK_2020_2.csv
+[ ] 09/01/2020 - 12/31/2020   onion_NSK_2020_3.csv
+[ ] 01/01/2021 - 04/30/2021   onion_NSK_2021_1.csv
+[ ] 05/01/2021 - 08/31/2021   onion_NSK_2021_2.csv
+[ ] 09/01/2021 - 12/31/2021   onion_NSK_2021_3.csv
+[ ] 01/01/2022 - 04/30/2022   onion_NSK_2022_1.csv
+[ ] 05/01/2022 - 08/31/2022   onion_NSK_2022_2.csv
+[ ] 09/01/2022 - 12/31/2022   onion_NSK_2022_3.csv
+[ ] 01/01/2023 - 04/30/2023   onion_NSK_2023_1.csv
+[ ] 05/01/2023 - 08/31/2023   onion_NSK_2023_2.csv
+[ ] 09/01/2023 - 12/31/2023   onion_NSK_2023_3.csv
+[ ] 01/01/2024 - 04/30/2024   onion_NSK_2024_1.csv
+[ ] 05/01/2024 - 08/31/2024   onion_NSK_2024_2.csv
+[ ] 09/01/2024 - 12/31/2024   onion_NSK_2024_3.csv
+[ ] 01/01/2025 - 04/30/2025   onion_NSK_2025_1.csv
+[ ] 05/01/2025 - 08/31/2025   onion_NSK_2025_2.csv
+[ ] 09/01/2025 - 10/30/2025   onion_NSK_2025_3.csv
+
+
+PART B - WHEAT  (second; download ONE file first and check it)
+Food grains -> Wheat (NOT "Wheat Atta") -> Madhya Pradesh -> Narmadapuram
+(may be listed as "Hoshangabad")
+
+Same 24 date ranges as onion. Name them:
+wheat_MP_2018_1.csv, wheat_MP_2018_2.csv, wheat_MP_2018_3.csv, ... up to wheat_MP_2025_3.csv
+
+[ ] 2018 (3 files)   [ ] 2019 (3 files)   [ ] 2020 (3 files)   [ ] 2021 (3 files)
+[ ] 2022 (3 files)   [ ] 2023 (3 files)   [ ] 2024 (3 files)   [ ] 2025 (3 files)
+
+
+PART C - LATER (final project, not needed for initial findings)
+- Potato: Vegetables and Spices -> Potato -> Uttar Pradesh -> Agra
+- Rice:   Food grains -> Rice -> West Bengal -> Bardhaman (may be "Purba Bardhaman")
+- Same downloads again with Data type: Quantity (arrival volumes)
+
+
+CHECK
+If any file has exactly 1,000 rows, it was cut off: split that period into 2 smaller files.
+
+
+ALREADY DONE (no download needed)
+- Weather 2017-2025 (Open-Meteo, data/weather_daily.csv)
+- World Bank Pink Sheet (downloaded automatically when the pipeline runs)
+
+
+CITATION (required by CEDA)
+CEDA Agri Market Data (CEDA-AMD), Centre for Economic Data & Analysis (CEDA), Ashoka University.

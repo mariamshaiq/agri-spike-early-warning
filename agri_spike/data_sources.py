@@ -13,6 +13,7 @@ import logging
 import re
 import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import numpy as np
@@ -34,13 +35,13 @@ def week_end(dates) -> pd.Series:
 
 PRICE_ALIASES = {
     "date": ("date", "arrival_date", "price_date", "t", "reported_date"),
-    "commodity": ("commodity", "commodity_name", "cmdt_name"),
-    "market": ("market", "market_name", "mandi", "mandi_name", "market_id"),
+    "commodity": ("commodity", "commodity_name", "cmdt_name", "cmdty"),
+    "market": ("market", "market_name", "mandi", "mandi_name", "market_id", "district", "district_name"),
     "state": ("state", "state_name"),
-    "modal_price": ("modal_price", "modal", "modal_price_rs_quintal", "modal_price_rs_per_quintal"),
-    "min_price": ("min_price", "min", "min_price_rs_quintal", "min_price_rs_per_quintal"),
-    "max_price": ("max_price", "max", "max_price_rs_quintal", "max_price_rs_per_quintal"),
-    "arrivals": ("arrivals", "arrival", "arrivals_tonnes", "arrival_tonnes", "arrival_qty", "quantity"),
+    "modal_price": ("modal_price", "p_modal", "modal", "modal_price_rs_quintal", "modal_price_rs_per_quintal"),
+    "min_price": ("min_price", "p_min", "min", "min_price_rs_quintal", "min_price_rs_per_quintal"),
+    "max_price": ("max_price", "p_max", "max", "max_price_rs_quintal", "max_price_rs_per_quintal"),
+    "arrivals": ("arrivals", "qty", "total_qty", "arrival", "arrivals_tonnes", "arrival_tonnes", "arrival_qty", "quantity"),
 }
 
 
@@ -199,11 +200,16 @@ def fetch_weather(start: str, end: str, cache_dir, pause: float = 1.0, timeout: 
     for region in regions.values():
         path = cache_dir / f"weather_{region.name}_{start}_{end}.csv"
         if not path.exists():
-            r = requests.get(OPEN_METEO_URL, timeout=timeout, params={
-                "latitude": region.lat, "longitude": region.lon,
-                "start_date": start, "end_date": end,
-                "daily": "precipitation_sum,temperature_2m_mean,temperature_2m_max",
-                "timezone": "Asia/Kolkata"})
+            for attempt in range(5):
+                r = requests.get(OPEN_METEO_URL, timeout=timeout, params={
+                    "latitude": region.lat, "longitude": region.lon,
+                    "start_date": start, "end_date": end,
+                    "daily": "precipitation_sum,temperature_2m_mean,temperature_2m_max",
+                    "timezone": "Asia/Kolkata"})
+                if r.status_code != 429:
+                    break
+                log.info("Open-Meteo rate limit; waiting %d s", 30 * (attempt + 1))
+                time.sleep(30 * (attempt + 1))
             r.raise_for_status()
             d = r.json()["daily"]
             pd.DataFrame({
@@ -244,8 +250,8 @@ def weekly_weather(daily: pd.DataFrame) -> pd.DataFrame:
 # ------------------------------------------------------------------ news ----
 
 EVENT_PATTERNS = {
-    "export_ban": r"export[\s_\-]*(ban|curb|restrict|duty|prohibit)|ban(s|ned)?[\s_\-]+(on[\s_\-]+)?export|"
-                  r"restrict\w*[\s_\-]+(\w+[\s_\-]+){0,2}export",
+    "export_ban": r"export[\s_\-]*(ban(?![a-z])|curb|restrict|duty|prohibit)|"
+                  r"(?<![a-z])(ban|bans|banned|banning|prohibit\w*|restrict\w*|curb\w*)[\W_]+(\w+[\W_]+){0,3}?export",
     "drought": r"drought|deficit[\s_\-]+(rain|monsoon)|dry[\s_\-]+spell",
     "flood": r"flood|cyclone|unseasonal[\s_\-]+rain",
     "strike": r"strike|protest|bandh|blockade",
@@ -253,6 +259,9 @@ EVENT_PATTERNS = {
 }
 EVENTS = tuple(EVENT_PATTERNS)
 _EVENT_RE = {k: re.compile(v, re.I) for k, v in EVENT_PATTERNS.items()}
+# "India lifts ban on rice export" means supply is easing, the opposite of a ban.
+_EASING_RE = re.compile(r"(lift|remov|eas|relax|withdr[ae]w|scrap)\w*[\W_]+(\w+[\W_]+){0,3}?"
+                        r"(ban|curb|restrict|duty|prohibit)", re.I)
 _COMMODITY_RE = {
     "onion": re.compile(r"(?<![a-z])onions?(?![a-z])", re.I),
     "potato": re.compile(r"(?<![a-z])(?<!sweet )(?<!sweet-)(?<!sweet_)potato(es)?(?![a-z])", re.I),
@@ -274,7 +283,9 @@ GKG_COLS = {3: "SourceCommonName", 4: "DocumentIdentifier", 8: "V2Themes", 10: "
 def articles_from_gkg(gkg: pd.DataFrame) -> pd.DataFrame:
     """Filter raw GKG rows to India + commodity + supply context, then tag events.
 
-    Text comes from the title, URL and themes, not the article body (Sec 6).
+    Text comes from the title and URL, not the article body (Sec 6). Themes only
+    help confirm supply context: on real GDELT rows they tagged an export-ban story
+    as "flood" and a crop-science story as "conflict", so they never set event flags.
     An article naming two commodities yields one row for each.
     """
     rows = []
@@ -286,9 +297,8 @@ def articles_from_gkg(gkg: pd.DataFrame) -> pd.DataFrame:
         title = match.group(1).strip() if match else ""
         if _LISTING_RE.search(title):
             continue
-        text = f"{title} {url} {rec.V2Themes}"
         subject = f"{title} {url}"
-        if not _SUPPLY_RE.search(text):
+        if not _SUPPLY_RE.search(f"{subject} {rec.V2Themes}"):
             continue
         for commodity, pattern in _COMMODITY_RE.items():
             if pattern.search(subject):
@@ -299,7 +309,9 @@ def articles_from_gkg(gkg: pd.DataFrame) -> pd.DataFrame:
                 row = {"date": pd.to_datetime(str(rec.DATE)[:8], format="%Y%m%d"),
                        "commodity": commodity, "source": rec.SourceCommonName,
                        "tone": tone, "title": title}
-                row.update({f"event_{k}": int(bool(p.search(text))) for k, p in _EVENT_RE.items()})
+                row.update({f"event_{k}": int(bool(p.search(subject))) for k, p in _EVENT_RE.items()})
+                if _EASING_RE.search(subject):
+                    row["event_export_ban"] = 0
                 rows.append(row)
     cols = ["date", "commodity", "source", "tone", "title"] + [f"event_{k}" for k in EVENTS]
     return pd.DataFrame(rows, columns=cols)
@@ -309,11 +321,11 @@ def parse_gkg_zip(content: bytes) -> pd.DataFrame:
     with zipfile.ZipFile(io.BytesIO(content)) as z:
         raw = z.read(z.namelist()[0])
     df = pd.read_csv(io.BytesIO(raw), sep="\t", header=None, encoding="utf-8", encoding_errors="replace",
-                     usecols=list(GKG_COLS), quoting=3, dtype=str, on_bad_lines="skip", engine="python")
+                     usecols=list(GKG_COLS), quoting=3, dtype=str, on_bad_lines="skip")
     return df.rename(columns=GKG_COLS)
 
 
-def fetch_gkg_sampled(start: str, end: str, out_csv, every_hours: int = 6, pause: float = 0.2,
+def fetch_gkg_sampled(start: str, end: str, out_csv, every_hours: int = 6, workers: int = 4,
                       timeout: int = 120) -> pd.DataFrame:
     """Download a time sample of raw GKG 2.0 files and keep matching articles.
 
@@ -334,22 +346,32 @@ def fetch_gkg_sampled(start: str, end: str, out_csv, every_hours: int = 6, pause
         if stamp[10:14] != "0000" or int(stamp[8:10]) % every_hours:
             continue
         if lo <= pd.Timestamp(stamp[:8]) <= hi and url not in done:
-            urls.append(url.replace("http://", "https://"))
+            urls.append(url)
     log.info("%d GKG files to fetch", len(urls))
-    for i, url in enumerate(urls):
-        try:
-            r = requests.get(url, timeout=timeout)
-            r.raise_for_status()
-            articles = articles_from_gkg(parse_gkg_zip(r.content))
-        except (requests.RequestException, zipfile.BadZipFile, ValueError) as exc:
-            log.warning("skipped %s: %s", url, exc)
-            continue
-        articles.to_csv(out_csv, mode="a", header=not out_csv.exists(), index=False)
-        with done_path.open("a") as f:
-            f.write(url.replace("https://", "http://") + "\n" + url + "\n")
-        if i % 100 == 0:
-            log.info("GKG %d/%d", i, len(urls))
-        time.sleep(pause)
+
+    def fetch_one(url: str) -> pd.DataFrame:
+        r = requests.get(url.replace("http://", "https://"), timeout=timeout)
+        r.raise_for_status()
+        return articles_from_gkg(parse_gkg_zip(r.content))
+
+    # Results are written here, in one thread, so the CSV and resume list stay intact.
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(fetch_one, url): url for url in urls}
+        for i, future in enumerate(as_completed(futures)):
+            url = futures[future]
+            try:
+                articles = future.result()
+            except (requests.RequestException, zipfile.BadZipFile, ValueError) as exc:
+                log.warning("skipped %s: %s", url, exc)
+                continue
+            if not articles.empty:
+                articles.to_csv(out_csv, mode="a", header=not out_csv.exists(), index=False)
+            with done_path.open("a") as f:
+                f.write(url + "\n")
+            if i % 100 == 0:
+                log.info("GKG %d/%d", i, len(urls))
+    if not out_csv.exists():
+        raise ValueError(f"No matching articles between {start} and {end}")
     return load_articles_csv(out_csv)
 
 
@@ -392,12 +414,41 @@ def add_finbert_sentiment(articles: pd.DataFrame, batch_size: int = 32) -> pd.Da
     return out
 
 
+def add_topics(articles: pd.DataFrame, fit_before, n_topics: int = 10, seed: int = 42,
+               min_titles: int = 200) -> pd.DataFrame:
+    """Add a BERTopic topic per title (Sec 6). Optional.
+
+    The model is fit only on titles dated before ``fit_before``, then applied to
+    all of them. Fitting on later titles would leak future events into features.
+    """
+    from bertopic import BERTopic  # imported here: large optional dependency
+    from umap import UMAP
+
+    out = articles.copy()
+    titles = out["title"].fillna("").astype(str)
+    usable = titles != ""
+    train = titles[usable & (pd.to_datetime(out["date"]) < pd.Timestamp(fit_before))].drop_duplicates()
+    if len(train) < min_titles:
+        raise ValueError(f"Only {len(train)} usable titles before {fit_before}; need {min_titles} to fit topics.")
+    model = BERTopic(embedding_model="all-MiniLM-L6-v2", nr_topics=n_topics + 1, min_topic_size=10,
+                     umap_model=UMAP(n_neighbors=15, n_components=5, min_dist=0.0, metric="cosine", random_state=seed))
+    model.fit(train.tolist())
+    out["topic"] = np.nan
+    assigned, _ = model.transform(titles[usable].tolist())
+    out.loc[usable, "topic"] = assigned
+    log.info("topics:\n%s", model.get_topic_info()[["Topic", "Count", "Name"]].to_string(index=False))
+    return out
+
+
 def weekly_news(articles: pd.DataFrame) -> pd.DataFrame:
     """Weekly counts, tone and event flags, with distinct sources per event (Sec 5.2)."""
     a = articles.copy()
     a["week"] = week_end(a["date"]).values
     rows = []
     has_sent = "sentiment" in a
+    has_topic = "topic" in a
+    # Topic -1 is BERTopic's "no topic" group: it carries no theme of its own.
+    topic_ids = [int(t) for t in sorted(a["topic"].dropna().unique()) if t >= 0] if has_topic else []
     for (commodity, week), g in a.groupby(["commodity", "week"]):
         row = {"commodity": commodity, "week": week, "article_count": len(g),
                "n_sources": g["source"].nunique(), "avg_tone": g["tone"].mean()}
@@ -407,6 +458,9 @@ def weekly_news(articles: pd.DataFrame) -> pd.DataFrame:
             hits = g[g[f"event_{e}"] == 1]
             row[f"event_{e}"] = len(hits)
             row[f"event_{e}_sources"] = hits["source"].nunique()
+        if has_topic:
+            shares = g["topic"].value_counts(normalize=True)
+            row.update({f"topic_{t}": float(shares.get(t, 0.0)) for t in topic_ids})
         titles = g["title"].dropna().astype(str)
         row["headlines"] = " || ".join(titles[titles != ""].drop_duplicates().head(5))
         rows.append(row)
@@ -427,13 +481,32 @@ def fetch_gdelt_headlines(query: str, max_records: int = 25, timeout: int = 60) 
 
 # --------------------------------------------------------- global context ---
 
-PINK_SHEET_URL = ("https://thedocs.worldbank.org/en/doc/5d903e848db1d1b83e0ec8f744e55570-0350012021/"
+# The World Bank changes this link when it publishes, so "latest" looks it up first.
+PINK_SHEET_URL = ("https://thedocs.worldbank.org/en/doc/74e8be41ceb20fa0da750cda2f6b9e4e-0050012026/"
                   "related/CMO-Historical-Data-Monthly.xlsx")
+PINK_SHEET_PAGE = "https://www.worldbank.org/en/research/commodity-markets"
 PINK_SERIES = {"rice": "Rice, Thai 5%", "wheat": "Wheat, US HRW"}
 
 
-def load_pink_sheet(path_or_url=PINK_SHEET_URL) -> pd.DataFrame:
+def latest_pink_sheet_url(timeout: int = 60) -> str:
+    """Find the current file on the World Bank page, or fall back to the known link."""
+    try:
+        page = requests.get(PINK_SHEET_PAGE, timeout=timeout, headers={"User-Agent": "Mozilla/5.0"})
+        page.raise_for_status()
+        found = re.search(r"https?://[^\"']*CMO-Historical-Data-Monthly\.xlsx", page.text)
+    except requests.RequestException as exc:
+        log.warning("could not read the World Bank page: %s", exc)
+        return PINK_SHEET_URL
+    if not found:
+        log.warning("no Pink Sheet link on the World Bank page; using the known link")
+        return PINK_SHEET_URL
+    return found.group(0)
+
+
+def load_pink_sheet(path_or_url="latest") -> pd.DataFrame:
     """Monthly global rice and wheat benchmarks: month, commodity, global_price."""
+    if str(path_or_url) == "latest":
+        path_or_url = latest_pink_sheet_url()
     if str(path_or_url).startswith("http"):
         r = requests.get(path_or_url, timeout=120)
         r.raise_for_status()
@@ -451,7 +524,11 @@ def load_pink_sheet(path_or_url=PINK_SHEET_URL) -> pd.DataFrame:
     for commodity, column in PINK_SERIES.items():
         frames.append(pd.DataFrame({"month": month.values, "commodity": commodity,
                                     "global_price": pd.to_numeric(data[column], errors="coerce").values}))
-    return pd.concat(frames, ignore_index=True).dropna()
+    out = pd.concat(frames, ignore_index=True).dropna()
+    newest = out["month"].max()
+    if newest < pd.Timestamp.today() - pd.Timedelta(days=100):
+        log.warning("Pink Sheet ends %s: weeks after that have no global context", newest.date())
+    return out
 
 
 def weekly_context(monthly: pd.DataFrame, weeks: pd.Series, max_age_days: int = 75) -> pd.DataFrame:
