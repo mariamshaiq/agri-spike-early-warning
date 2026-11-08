@@ -73,6 +73,69 @@ class AnthropicBackend:
         return json.loads(text) if text else None
 
 
+OLLAMA_DEFAULT_MODEL = "qwen2.5:3b"
+OLLAMA_URL = "http://127.0.0.1:11434"
+
+
+class OllamaBackend:
+    """A free local model served by Ollama (https://ollama.com), asked for schema-constrained JSON.
+
+    Runs on the user's own machine, so results are reproducible and nothing leaves
+    the computer. Temperature 0 and a fixed seed keep answers stable between runs.
+    """
+
+    def __init__(self, model: str = OLLAMA_DEFAULT_MODEL, url: str = OLLAMA_URL, timeout: int = 600,
+                 seed: int = 42):
+        import requests
+
+        self._requests = requests
+        self.model, self.url, self.timeout, self.seed = model, url.rstrip("/"), timeout, seed
+        try:
+            requests.get(f"{self.url}/api/version", timeout=5).raise_for_status()
+        except requests.RequestException as exc:
+            raise RuntimeError(f"Ollama is not reachable at {self.url}. Start the Ollama app, "
+                               f"then run: ollama pull {model}") from exc
+
+    def complete_json(self, system: str, user: str, schema: dict) -> dict | None:
+        requests = self._requests
+        try:
+            r = requests.post(f"{self.url}/api/chat", timeout=self.timeout, json={
+                "model": self.model, "stream": False, "format": schema,
+                "options": {"temperature": 0, "seed": self.seed},
+                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            })
+        except requests.RequestException as exc:
+            log.warning("Ollama request failed: %s", exc)
+            return None
+        if r.status_code == 404:
+            raise RuntimeError(f"Ollama has no model '{self.model}'. Run: ollama pull {self.model}")
+        if not r.ok:
+            log.warning("Ollama error %s: %s", r.status_code, r.text[:200])
+            return None
+        try:
+            result = json.loads(r.json()["message"]["content"])
+        except (KeyError, ValueError) as exc:
+            log.warning("Ollama returned unreadable JSON: %s", exc)
+            return None
+        return _validated(result, schema)
+
+
+def _validated(result, schema: dict) -> dict | None:
+    """Small models occasionally drift from the schema: check keys and clamp scores to [0, 1]."""
+    if not isinstance(result, dict) or not all(k in result for k in schema.get("required", [])):
+        log.warning("LLM answer is missing required fields")
+        return None
+    for key in ("risk_score", "confidence"):
+        try:
+            result[key] = min(1.0, max(0.0, float(result[key])))
+        except (TypeError, ValueError):
+            log.warning("LLM answer has a non-numeric %s", key)
+            return None
+    if not isinstance(result.get("discounted_claims"), list):
+        result["discounted_claims"] = []
+    return result
+
+
 class CachedBackend:
     """Replays earlier answers, keeping reruns stable and free (Sec 6, Sec 7)."""
 

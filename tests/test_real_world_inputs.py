@@ -191,3 +191,74 @@ def test_agents_end_to_end_through_real_sdk(stub_api, tmp_path):
 def test_refusal_through_real_sdk_falls_back_to_rules(stub_api):
     stub_api.reply = _message("", stop_reason="refusal")
     assert llm.AnthropicBackend().complete_json("s", "u", llm.VERDICT_SCHEMA) is None
+
+
+# --- Ollama backend against a local stand-in server ---------------------------
+
+class _OllamaStub(BaseHTTPRequestHandler):
+    reply = None
+    status = 200
+    seen: list = []
+
+    def _send(self, code, payload):
+        data = json.dumps(payload).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        self._send(200, {"version": "0.0.0-test"})
+
+    def do_POST(self):
+        _OllamaStub.seen.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+        self._send(_OllamaStub.status, _OllamaStub.reply)
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def ollama_stub():
+    server = HTTPServer(("127.0.0.1", 0), _OllamaStub)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    _OllamaStub.seen, _OllamaStub.status = [], 200
+    yield _OllamaStub, f"http://127.0.0.1:{server.server_port}"
+    server.shutdown()
+
+
+def _ollama_reply(content):
+    return {"model": "qwen2.5:3b", "message": {"role": "assistant", "content": content}, "done": True}
+
+
+def test_ollama_backend_sends_schema_and_parses(ollama_stub):
+    stub, url = ollama_stub
+    stub.reply = _ollama_reply(json.dumps({"risk_score": 1.4, "confidence": "0.5", "rationale": "dry spell",
+                                           "discounted_claims": None}))
+    out = llm.OllamaBackend(url=url).complete_json("sys", "user", llm.VERDICT_SCHEMA)
+    assert out == {"risk_score": 1.0, "confidence": 0.5, "rationale": "dry spell", "discounted_claims": []}
+    sent = stub.seen[0]
+    assert sent["format"] == llm.VERDICT_SCHEMA and sent["stream"] is False
+    assert sent["options"]["temperature"] == 0 and sent["messages"][0] == {"role": "system", "content": "sys"}
+
+
+@pytest.mark.parametrize("content", ["not json", json.dumps({"risk_score": 0.3}),
+                                     json.dumps({"risk_score": "high", "confidence": 1, "rationale": "x",
+                                                 "discounted_claims": []})])
+def test_ollama_bad_answers_fall_back_to_rules(ollama_stub, content):
+    stub, url = ollama_stub
+    stub.reply = _ollama_reply(content)
+    assert llm.OllamaBackend(url=url).complete_json("s", "u", llm.VERDICT_SCHEMA) is None
+
+
+def test_ollama_missing_model_stops_the_run(ollama_stub):
+    stub, url = ollama_stub
+    stub.status, stub.reply = 404, {"error": "model not found"}
+    with pytest.raises(RuntimeError, match="ollama pull"):
+        llm.OllamaBackend(url=url).complete_json("s", "u", llm.VERDICT_SCHEMA)
+
+
+def test_ollama_not_running_gives_clear_error():
+    with pytest.raises(RuntimeError, match="not reachable"):
+        llm.OllamaBackend(url="http://127.0.0.1:9")

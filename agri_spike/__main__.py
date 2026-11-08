@@ -44,10 +44,16 @@ def _build(args, cfg: Config):
 
     backend, mode = None, "rule-based"
     if args.llm:
-        from .llm import AnthropicBackend, CachedBackend
+        from .llm import DEFAULT_MODEL, OLLAMA_DEFAULT_MODEL, AnthropicBackend, CachedBackend, OllamaBackend
 
-        backend = CachedBackend(AnthropicBackend(model=args.llm_model), Path(args.out) / "llm_cache", args.llm_model)
-        mode = f"LLM ({args.llm_model}) on up to {cfg.llm_max_calls} calls, rule-based otherwise"
+        if args.llm_backend == "ollama":
+            model = args.llm_model or OLLAMA_DEFAULT_MODEL
+            inner = OllamaBackend(model=model, seed=cfg.seed)
+        else:
+            model = args.llm_model or DEFAULT_MODEL
+            inner = AnthropicBackend(model=model)
+        backend = CachedBackend(inner, Path(args.out) / "llm_cache", f"{args.llm_backend}:{model}")
+        mode = f"LLM ({args.llm_backend}: {model}) on up to {cfg.llm_max_calls} calls, rule-based otherwise"
     # Rows before the study window only warm up rolling features and z-scores.
     # Filtering first also keeps the LLM budget from being spent on them.
     frame = frame[(frame["week"] >= cfg.start) & ~frame["long_gap"]].reset_index(drop=True)
@@ -157,8 +163,11 @@ def main() -> None:
     run.add_argument("--reference", help="Reference price CSV for the cross-check: date, commodity, price")
     run.add_argument("--pink-sheet", help="World Bank Pink Sheet file or URL, or 'latest' to look up the current file")
     run.add_argument("--rule", default="either", choices=["threshold", "percentile", "either"])
-    run.add_argument("--llm", action="store_true", help="Use Claude for agent reasoning (paid, needs credentials)")
-    run.add_argument("--llm-model", default="claude-opus-5-5")
+    run.add_argument("--llm", action="store_true", help="Use an LLM for agent reasoning (see --llm-backend)")
+    run.add_argument("--llm-backend", default="anthropic", choices=["anthropic", "ollama"],
+                     help="anthropic: Claude API (paid, needs a key); ollama: free local model")
+    run.add_argument("--llm-model", default=None,
+                     help="Model name; defaults to claude-opus-5-5 (anthropic) or qwen2.5:3b (ollama)")
     run.add_argument("--llm-max-calls", type=int, default=200)
     run.add_argument("--seed", type=int, default=42)
     run.add_argument("--quick", action="store_true", help="Fewer bootstrap samples and rules")
