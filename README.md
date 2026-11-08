@@ -31,29 +31,58 @@ Takes about 2 minutes (`--quick` is faster). Synthetic results only show that th
    ```bash
    python -m agri_spike fetch-weather --start 2004-01-01 --out data/weather_daily_2004_2025.csv
    ```
-3. Get news, using one of these routes:
-   - GDELT DOC 2.0 API (free, no account, 2017 on, about 8 hours for four crops, resumable; raw replies saved in `data/doc_raw`):
+3. Get news. The route used for the results is **GDELT through BigQuery, in slices of a few years** (each slice scans about 0.26 TB per year, so up to about 3 years fits in the free sandbox's 1 TB a month; no card needed):
+   1. Print the query for one slice, paste it into the BigQuery console, and check the size estimate before clicking Run:
+      ```bash
+      python -m agri_spike news-sql --start 2019-01-01 --end 2021-12-31
+      ```
+   2. Save the result with **Save results → CSV (Google Drive)**, download it, and name it `data/gkg_<years>.csv` (for example `data/gkg_2019_2021.csv`).
+   3. Repeat for the other slices, then convert and combine every `data/gkg_*.csv` into `data/news_articles.csv`:
+      ```bash
+      python scripts/combine_news.py
+      ```
+   The data used so far covers 2019 to October 2025 (slices 2019–2021, 2022, 2023–2025). Add `2015-02-18` to `2018-12-31` the same way.
+
+   Other routes, free and without an account but weaker:
+   - GDELT DOC 2.0 API (2017 on, at most 250 articles per crop-week, heavily throttled; raw replies saved in `data/doc_raw`):
      ```bash
      python -m agri_spike fetch-news-doc --start 2017-01-01 --out data/doc_articles.csv
      ```
-   - Sampled raw GDELT files (free, no account, resumable, slow):
+   - Sampled raw GDELT files (resumable, slow, thin):
      ```bash
      python -m agri_spike fetch-news --every-hours 6
-     ```
-   - Full GDELT through BigQuery: run the printed query, export the result to CSV, then convert it:
-     ```bash
-     python -m agri_spike news-sql
-     python -m agri_spike convert-gkg export.csv
      ```
 4. Optionally, add FinBERT sentiment and BERTopic topics. This needs the optional packages in `requirements.txt` and downloads the models once. Topics are fit only on titles before `--fit-before`, so later events can't leak into them. Then pass the new file to `--news`:
    ```bash
    python -m agri_spike enrich-news --finbert --topics 10 --fit-before 2023-01-01
    ```
-5. Run the pipeline:
+5. Run the pipeline. Price and weather only (about 15 minutes):
    ```bash
-   python -m agri_spike run --prices data/prices_all.csv --weather data/weather_daily_2004_2025.csv --start 2005-01-01 --news data/doc_articles.csv --out outputs/real
+   python -m agri_spike run --prices data/prices_all.csv --weather data/weather_daily_2004_2025.csv --start 2005-01-01 --out outputs/all_2005
+   ```
+   With news and rule-based agents:
+   ```bash
+   python -m agri_spike run --prices data/prices_all.csv --weather data/weather_daily_2004_2025.csv --news data/news_articles.csv --start 2005-01-01 --out outputs/all_2005_news
+   ```
+   With news and the LLM reconciler on a sample of news weeks (Groq free tier; see the LLM section below):
+   ```bash
+   python -m agri_spike run --prices data/prices_all.csv --weather data/weather_daily_2004_2025.csv --news data/news_articles.csv --start 2005-01-01 --llm --llm-backend groq --llm-max-calls 120 --out outputs/all_2005_groq
    ```
    The terminal shows PR-AUC, precision, recall, false alarms and accuracy for each model on the test years, then the latest alert for each crop and horizon.
+
+## LLM agents
+
+`--llm` replaces the rule-based reconciler with an LLM on a seeded random sample of weeks that have news and either a news claim or disagreeing agents. The LLM reads the three agent reports and the week's headlines (with the year withheld) and returns a risk score, confidence, rationale and discounted claims as schema-checked JSON. Every answer is cached in `<out>/llm_cache`, so a rerun with the same `--out` is free and identical, and an interrupted run continues where it stopped.
+
+| Backend | Model (default) | Cost | Setup |
+|---|---|---|---|
+| `groq` | `openai/gpt-oss-120b` | Free tier, no card (about 120 calls a day for this pipeline); paid tier about $1–3 for a full run | Create a key at https://console.groq.com/keys, then in PowerShell: `$env:GROQ_API_KEY = "<key>"` (no space after the quote) |
+| `anthropic` | `claude-opus-5-5` | Paid, about $0.02 a call | `pip install anthropic` and an Anthropic API key |
+| `ollama` | `qwen2.5:3b` | Free, local | Install [Ollama](https://ollama.com), then `ollama pull qwen2.5:3b`. About 4.5 minutes a call on a laptop without a GPU |
+
+`--llm-max-calls` sets the budget: half the calls go to the multi-agent prompt and half to the single-agent prompt, so 120 calls cover 60 weeks. A full trial on every news week needs about 2,000–3,000 calls. On Groq's free tier, run the same command each day with a large `--llm-max-calls` and the same `--out`; it stops cleanly at the daily limit and continues from the cache the next day.
+
+Never put an API key in code, commits or screenshots.
 
 Optional flags:
 
@@ -62,8 +91,9 @@ Optional flags:
 | `--pink-sheet latest` | World Bank rice and wheat context. `latest` looks up the current file on the World Bank page; a path or URL also works. Values older than 75 days are treated as missing |
 | `--reference FILE` | Price cross-check, for example DCA retail. Columns: `date, commodity, price` |
 | `--start DATE` | First study week. Default 2015-02-18 (start of GDELT 2.0); `2005-01-01` uses the longer CEDA history, which rice and wheat need |
-| `--llm` | LLM agent reasoning. Capped by `--llm-max-calls`, cached in `<out>/llm_cache` |
-| `--llm-backend anthropic\|ollama` | `anthropic`: Claude API (paid; needs `pip install anthropic` and credentials). `ollama`: free local model through [Ollama](https://ollama.com), default `qwen2.5:3b` (run `ollama pull qwen2.5:3b` first) |
+| `--llm` | LLM agent reasoning (see LLM agents above). Capped by `--llm-max-calls`, cached in `<out>/llm_cache` |
+| `--llm-backend groq\|anthropic\|ollama` | Which LLM service to use; default `anthropic` |
+| `--llm-model NAME` | Override the backend's default model |
 | `--rule threshold\|percentile\|either` | Primary spike rule |
 
 ## Outputs
@@ -94,10 +124,12 @@ Optional flags:
 ## Known limits
 
 - **Rule-based agents do not test the research question.** They restate features the classifier already has, so comparing `multi_agent` with `no_agent` means something only with `--llm`.
-- **With `--llm`, only a sample of weeks uses the LLM,** which limits how much of the comparison reflects it. Raise `--llm-max-calls` for final results.
-- **Use BigQuery for final results, not sampled GDELT.** A real test on July 2022 to December 2023, scanning every 12 hours, read 1,093 files in 38 minutes and kept only 299 articles, so most commodity-weeks had one article or none. That is too few for the agents' two-source corroboration check. The sampled route suits trying the pipeline out.
+- **With `--llm`, only a sample of weeks uses the LLM,** which limits how much of the comparison reflects it. The submitted results used 120 calls (58 weeks of about 1,400 news weeks) and changed little. Raise `--llm-max-calls` for final results.
+- **News starts in 2019 in the current data,** so news effects are learned from 2019–2022 only. Weeks before news begins have missing news features, which are imputed.
+- **Use BigQuery for final results, not sampled GDELT.** A real test on July 2022 to December 2023, scanning every 12 hours, read 1,093 files in 38 minutes and kept only 299 articles, so most commodity-weeks had one article or none. That is too few for the agents' two-source corroboration check.
+- **India filter:** GDELT codes both India and the US state of Indiana as "IN". The query and loader check the country field, so Indiana is excluded. Exports made with the first version of the query are repaired by `scripts/combine_news.py`.
 - **Event flags come from titles and URLs,** using keywords. On real headlines they also caught stories about other countries (a drought in Indonesia, floods in China) and politics ("Rice war in Karnataka"). Check a sample on your data (Sec 7).
-- **The BigQuery query scans about 3.1 TB** for 2015 to 2025, above the free sandbox's 1 TB a month. The DOC API route is free but caps results at 250 articles per crop-week and starts in 2017.
-- **GDELT throttles the DOC API.** Refused requests wait 5 minutes and retry; a long run can stall for an hour or more.
-- **Never run for real:** live Claude calls, the BigQuery query and the AgMarkNet live feed. See `tests/test_real_world_inputs.py` for what is checked offline.
+- **The BigQuery query scans about 3.1 TB** for 2015 to 2025, above the free sandbox's 1 TB a month, hence the slices. The DOC API route is free but caps results at 250 articles per crop-week, starts in 2017 and is heavily throttled.
+- **Arrivals are downloaded but used only to weight daily prices into weekly prices,** not yet as a feature.
+- **Checked offline only:** live Claude calls and the AgMarkNet live feed. Groq, CEDA, Open-Meteo and the BigQuery exports have been run for real. See `tests/test_real_world_inputs.py` for what is checked offline.
 - **Weekly prices can shift when the mix of reporting mandis changes,** independent of any real price move. `coverage_log.csv` records coverage so this can be inspected.
