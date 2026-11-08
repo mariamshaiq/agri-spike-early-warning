@@ -33,6 +33,15 @@ def _build(args, cfg: Config):
             if not value:
                 log.warning("%s not given: the ablations that need it are skipped", name)
 
+    if args.commodities:
+        keep = [c.strip() for c in args.commodities.split(",") if c.strip()]
+        prices = prices[prices["commodity"].isin(keep)]
+        if articles is not None:
+            articles = articles[articles["commodity"].isin(keep)]
+        if prices.empty:
+            raise SystemExit(f"No prices for --commodities {args.commodities}")
+        log.info("modelling only: %s", ", ".join(keep))
+
     weekly = ds.weekly_prices(prices, cfg.ffill_limit_weeks)
     weather = ds.weekly_weather(weather_daily) if weather_daily is not None else None
     news = ds.weekly_news(articles) if articles is not None else None
@@ -209,6 +218,9 @@ def main() -> None:
     run.add_argument("--reference", help="Reference price CSV for the cross-check: date, commodity, price")
     run.add_argument("--pink-sheet", help="World Bank Pink Sheet file or URL, or 'latest' to look up the current file")
     run.add_argument("--rule", default="either", choices=["threshold", "percentile", "either"])
+    run.add_argument("--commodities", default="",
+                     help="Comma-separated crops to model, e.g. onion (default: every crop in the price file). "
+                          "One crop gives a per-crop model; see scripts/compare_per_crop.py")
     run.add_argument("--start", default=None,
                      help="First study week (default 2015-02-18, the start of GDELT news). Earlier weeks need "
                           "earlier price and weather data; news features are left missing before 2015")
