@@ -9,6 +9,7 @@ articles  date, commodity, source, tone, title, event_<name> (0/1)
 from __future__ import annotations
 
 import io
+import json
 import logging
 import re
 import time
@@ -477,6 +478,124 @@ def fetch_gdelt_headlines(query: str, max_records: int = 25, timeout: int = 60) 
     except ValueError as exc:  # GDELT answers rate limiting with plain text
         raise RuntimeError(f"GDELT DOC API: {r.text[:120]}") from exc
     return pd.DataFrame(items)
+
+
+# ------------------------------------------- GDELT DOC 2.0 history (free) ----
+# A free alternative to the BigQuery GKG route. The DOC API searches news from
+# January 2017, returns at most 250 articles per request and asks for a pause of
+# several seconds between requests. Every raw response is saved, so the dataset
+# can be rebuilt exactly even though the live index may change later.
+
+DOC_URL = "https://api.gdeltproject.org/api/v2/doc/doc"
+DOC_START = "2017-01-01"
+DOC_MAX_RECORDS = 250
+# One OR group per query: GDELT rejects queries with two. Market and supply
+# context is checked afterwards with the same rules as the GKG route.
+DOC_QUERIES = {"onion": "(onion OR onions)", "potato": "(potato OR potatoes)", "rice": "rice", "wheat": "wheat"}
+DOC_FILTERS = "sourcecountry:india sourcelang:english"
+_DOC_HEADERS = {"User-Agent": "agri-spike-research/1.0"}
+
+
+def _doc_request(params: dict, raw_path: Path, pause: float, timeout: int = 90, tries: int = 24,
+                 backoff: float = 300.0) -> dict:
+    """One DOC API call, cached on disk. GDELT signals overload with a plain-text reply.
+
+    A refusal is followed by a long wait (5 minutes by default): retrying sooner
+    keeps GDELT's throttle engaged. 24 tries cover about two hours of throttling.
+    """
+    if raw_path.exists():
+        return json.loads(raw_path.read_text(encoding="utf-8"))
+    for attempt in range(tries):
+        time.sleep(pause)
+        try:
+            r = requests.get(DOC_URL, params=params, headers=_DOC_HEADERS, timeout=timeout)
+            text = r.text.strip()
+        except requests.RequestException as exc:
+            text, r = f"request failed: {exc}", None
+        if r is not None and r.ok and (text == "" or text.startswith("{")):
+            data = json.loads(text, strict=False) if text else {}
+            raw_path.parent.mkdir(parents=True, exist_ok=True)
+            raw_path.write_text(json.dumps(data), encoding="utf-8")
+            return data
+        log.info("GDELT DOC API not ready (%s); waiting %d s", text[:50], backoff)
+        time.sleep(backoff)
+    raise RuntimeError(f"GDELT DOC API gave no answer after {tries} tries: {params}")
+
+
+def articles_from_doc(items: list[dict], commodity: str, tone_by_day: dict | None = None) -> pd.DataFrame:
+    """DOC API article list for one commodity -> the standard articles table.
+
+    Uses the same title rules as the GKG route: the commodity must be named in the
+    title or URL, with a market or supply word, and marketplace listings are
+    dropped. Tone is the GDELT daily average for that commodity's coverage, as the
+    article list carries no per-article tone.
+    """
+    tone_by_day = tone_by_day or {}
+    rows, seen = [], set()
+    for item in items:
+        url, title = str(item.get("url", "")), " ".join(str(item.get("title", "")).split())
+        if url in seen or _LISTING_RE.search(title):
+            continue
+        subject = f"{title} {url}"
+        if not (_COMMODITY_RE[commodity].search(subject) and _SUPPLY_RE.search(subject)):
+            continue
+        seen.add(url)
+        date = pd.to_datetime(str(item.get("seendate", ""))[:8], format="%Y%m%d", errors="coerce")
+        if pd.isna(date):
+            continue
+        row = {"date": date, "commodity": commodity, "source": item.get("domain", ""),
+               "tone": tone_by_day.get(date.strftime("%Y%m%d"), np.nan), "title": title, "url": url}
+        row.update({f"event_{k}": int(bool(p.search(subject))) for k, p in _EVENT_RE.items()})
+        if _EASING_RE.search(subject):
+            row["event_export_ban"] = 0
+        rows.append(row)
+    cols = ["date", "commodity", "source", "tone", "title", "url"] + [f"event_{k}" for k in EVENTS]
+    return pd.DataFrame(rows, columns=cols)
+
+
+def fetch_news_doc(start: str, end: str, out_csv, raw_dir, commodities=COMMODITIES, pause: float = 15.0,
+                   window_days: int = 7) -> pd.DataFrame:
+    """Weekly article lists plus daily tone from the GDELT DOC API, for each commodity.
+
+    About 470 requests per commodity for 2017-2025; at 15 s apart that is about
+    2 hours per commodity. Interrupted runs resume from the saved responses.
+    """
+    lo, hi = max(pd.Timestamp(start), pd.Timestamp(DOC_START)), pd.Timestamp(end)
+    raw_dir = Path(raw_dir)
+    frames, capped = [], []
+    for commodity in commodities:
+        query = f"{DOC_QUERIES[commodity]} {DOC_FILTERS}"
+        tone_by_day = {}
+        for year in range(lo.year, hi.year + 1):
+            y0, y1 = max(lo, pd.Timestamp(f"{year}-01-01")), min(hi, pd.Timestamp(f"{year}-12-31 23:59:59"))
+            data = _doc_request({"query": query, "mode": "timelinetone", "format": "json",
+                                 "startdatetime": y0.strftime("%Y%m%d%H%M%S"),
+                                 "enddatetime": y1.strftime("%Y%m%d%H%M%S")},
+                                raw_dir / commodity / f"tone_{year}.json", pause)
+            for series in data.get("timeline", []):
+                tone_by_day.update({p["date"][:8]: p["value"] for p in series.get("data", [])})
+        windows = pd.date_range(lo, hi, freq=f"{window_days}D")
+        for i, w0 in enumerate(windows):
+            w1 = min(w0 + pd.Timedelta(days=window_days) - pd.Timedelta(seconds=1), hi)
+            data = _doc_request({"query": query, "mode": "artlist", "maxrecords": DOC_MAX_RECORDS,
+                                 "format": "json", "sort": "hybridrel",
+                                 "startdatetime": w0.strftime("%Y%m%d%H%M%S"),
+                                 "enddatetime": w1.strftime("%Y%m%d%H%M%S")},
+                                raw_dir / commodity / f"articles_{w0:%Y%m%d}.json", pause)
+            items = data.get("articles", [])
+            if len(items) >= DOC_MAX_RECORDS:
+                capped.append(f"{commodity} {w0.date()}")
+            frames.append(articles_from_doc(items, commodity, tone_by_day))
+            if i % 25 == 0:
+                log.info("%s: week %d/%d", commodity, i + 1, len(windows))
+    if capped:
+        log.warning("%d windows hit the %d-article cap (counts there are a floor): %s",
+                    len(capped), DOC_MAX_RECORDS, ", ".join(capped[:10]))
+    out = pd.concat(frames, ignore_index=True).drop_duplicates(["commodity", "url"])
+    out = out.sort_values(["commodity", "date"]).reset_index(drop=True)
+    Path(out_csv).parent.mkdir(parents=True, exist_ok=True)
+    out.to_csv(out_csv, index=False)
+    return out
 
 
 # --------------------------------------------------------- global context ---

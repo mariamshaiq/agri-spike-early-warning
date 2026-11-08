@@ -262,3 +262,52 @@ def test_ollama_missing_model_stops_the_run(ollama_stub):
 def test_ollama_not_running_gives_clear_error():
     with pytest.raises(RuntimeError, match="not reachable"):
         llm.OllamaBackend(url="http://127.0.0.1:9")
+
+
+# ---- GDELT DOC API route (free alternative to BigQuery) ----
+
+def _doc_item(title, url="https://economictimes.indiatimes.com/a", date="20231208T091500Z"):
+    return {"url": url, "title": title, "seendate": date, "domain": "economictimes.indiatimes.com"}
+
+
+def test_doc_articles_use_the_gkg_title_rules():
+    items = [
+        _doc_item("Govt bans onion exports till March 31 as prices surge", url="https://x.in/1"),
+        _doc_item("How to make onion soup at home", url="https://x.in/2"),           # recipe: no supply word
+        _doc_item("India lifts ban on onion exports", url="https://x.in/3"),         # easing, not a ban
+        _doc_item("Govt bans onion exports till March 31 as prices surge", url="https://x.in/1"),  # duplicate
+        _doc_item("Buy Red Onion from Nashik at Wholesale Price of Rs 30/Kg", url="https://x.in/4"),
+    ]
+    out = ds.articles_from_doc(items, "onion", {"20231208": -2.5})
+    assert list(out["url"]) == ["https://x.in/1", "https://x.in/3"]
+    assert list(out["event_export_ban"]) == [1, 0]
+    assert out["tone"].eq(-2.5).all() and out["date"].eq(pd.Timestamp("2023-12-08")).all()
+
+
+def test_doc_fetch_retries_caches_and_feeds_weekly_news(monkeypatch, tmp_path):
+    calls = []
+
+    class Reply:
+        def __init__(self, text, ok=True):
+            self.text, self.ok = text, ok
+
+    def fake_get(url, params, headers, timeout):
+        calls.append(params["mode"])
+        if len(calls) == 1:
+            return Reply("Please limit requests to one every 5 seconds")
+        if params["mode"] == "timelinetone":
+            return Reply(json.dumps({"timeline": [{"data": [{"date": "20231208T000000Z", "value": -1.5}]}]}))
+        return Reply(json.dumps({"articles": [_doc_item("Onion prices soar after export ban")]}))
+
+    monkeypatch.setattr(ds.requests, "get", fake_get)
+    monkeypatch.setattr(ds.time, "sleep", lambda s: None)
+    args = ("2023-12-04", "2023-12-10", tmp_path / "a.csv", tmp_path / "raw")
+    out = ds.fetch_news_doc(*args, commodities=("onion",), pause=0)
+    assert calls == ["timelinetone", "timelinetone", "artlist"]  # first reply was the rate-limit text
+    assert len(out) == 1 and out["tone"].iloc[0] == -1.5 and out["event_export_ban"].iloc[0] == 1
+
+    ds.fetch_news_doc(*args, commodities=("onion",), pause=0)  # second run reads the saved responses
+    assert len(calls) == 3
+
+    weekly = ds.weekly_news(ds.load_articles_csv(tmp_path / "a.csv"))
+    assert weekly["article_count"].iloc[0] == 1 and "Onion prices soar" in weekly["headlines"].iloc[0]

@@ -1,8 +1,8 @@
-"""Combine CEDA daily-table exports into data/prices_all.csv for the pipeline.
+"""Turn data/ceda_daily.csv (from scripts/fetch_ceda.py) into the pipeline's price files.
 
-Inputs (saved from the CEDA "Daily" table view, All India):
-  data/onion_allindia_daily_2018_2025.csv        columns: date, modal_price, min_price, max_price
-  data/wheat_potato_rice_daily_2018_2025.csv     columns: commodity, date, modal_price, min_price, max_price
+Writes:
+  data/prices_all.csv     onion, potato, rice, wheat
+  data/prices_onion.csv   onion only
 
 Days whose modal price is more than 3x, or under a third of, the 15-day centred
 median are dropped as data-entry errors (one potato day in 2018).
@@ -14,15 +14,11 @@ from pathlib import Path
 import pandas as pd
 
 DATA = Path(__file__).resolve().parent.parent / "data"
+COLUMNS = ["date", "commodity", "market", "modal_price", "min_price", "max_price", "arrivals"]
 
 
 def main() -> None:
-    onion = pd.read_csv(DATA / "onion_allindia_daily_2018_2025.csv")
-    onion.insert(0, "commodity", "onion")
-    others = pd.read_csv(DATA / "wheat_potato_rice_daily_2018_2025.csv")
-    d = pd.concat([onion, others], ignore_index=True)
-    d["date"] = pd.to_datetime(d["date"], format="%d/%m/%Y")
-    d = d.sort_values(["commodity", "date"])
+    d = pd.read_csv(DATA / "ceda_daily.csv", parse_dates=["date"]).sort_values(["commodity", "date"])
 
     kept = []
     for commodity, g in d.groupby("commodity"):
@@ -35,9 +31,9 @@ def main() -> None:
 
     out = pd.concat(kept)
     out["market"] = "All India"
-    out[["date", "commodity", "market", "modal_price", "min_price", "max_price"]].to_csv(
-        DATA / "prices_all.csv", index=False)
-    print(f"wrote {DATA / 'prices_all.csv'} ({len(out)} rows)")
+    out[COLUMNS].to_csv(DATA / "prices_all.csv", index=False)
+    out.loc[out["commodity"] == "onion", COLUMNS].to_csv(DATA / "prices_onion.csv", index=False)
+    print(f"wrote prices_all.csv ({len(out)} rows) and prices_onion.csv")
 
 
 if __name__ == "__main__":

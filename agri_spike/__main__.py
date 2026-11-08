@@ -66,6 +66,8 @@ def _build(args, cfg: Config):
 
 def cmd_run(args) -> None:
     cfg = Config(label_rule=args.rule, seed=args.seed, llm_max_calls=args.llm_max_calls)
+    if args.start:
+        cfg = replace(cfg, start=pd.Timestamp(args.start))
     if args.quick:
         cfg = replace(cfg, bootstrap_samples=50, sensitivity_rules=(args.rule, "percentile") if args.rule != "percentile" else ("percentile",))
     frame, weekly, crosscheck, mode = _build(args, cfg)
@@ -111,7 +113,40 @@ def cmd_run(args) -> None:
     }
     out = Path(args.out)
     report.write_outputs(out, results, args.synthetic, cfg)
-    print(f"Report written to {out / 'report.md'}")
+    _print_summary(metrics, results["alerts"])
+    print()
+    print(f"Full report: {out / 'report.md'}")
+
+
+def _pct(v) -> str:
+    return "  -" if pd.isna(v) else f"{100 * v:3.0f}%"
+
+
+def _print_summary(metrics: pd.DataFrame, alerts) -> None:
+    """Test-year scores and the latest alerts, so a run can be read without opening the report."""
+    test = metrics[metrics["split"] == "test"].sort_values(["horizon", "pr_auc"], ascending=[True, False])
+    print()
+    print("=== Test years: how well each model warns of spikes ===")
+    print("PR-AUC: ranking skill (guessing scores the base rate). Precision: share of alerts followed by a spike.")
+    print("Recall: share of spikes that got an alert. Accuracy is high even for 'never alert', so compare it with that.")
+    print()
+    for k, g in test.groupby("horizon"):
+        r0 = g.iloc[0]
+        print(f"{k} weeks ahead: {int(r0['rows'])} weeks, {int(r0['positives'])} spike weeks, "
+              f"base rate {r0['base_rate']:.2f}, 'never alert' accuracy {_pct(1 - r0['base_rate'])}")
+        print(f"  {'model':<15}{'PR-AUC':>8}  {'90% interval':<13}{'precision':>10}{'recall':>8}{'false alarms':>14}{'accuracy':>10}")
+        for _, r in g.iterrows():
+            ci = f"{r['pr_auc_lo']:.2f}-{r['pr_auc_hi']:.2f}" if pd.notna(r.get("pr_auc_lo")) else ""
+            print(f"  {r['feature_set']:<15}{r['pr_auc']:>8.3f}  {ci:<13}{_pct(r['precision']):>10}"
+                  f"{_pct(r['recall']):>8}{_pct(r['false_alarm_rate']):>14}{_pct(r.get('accuracy')):>10}")
+        print()
+    print("=== Latest alerts (most recent week in the price data) ===")
+    if not alerts:
+        print("  none: no horizon had enough spikes to model")
+    for a in alerts:
+        print(f"  {a['commodity']:<7} week of {a['week']}, {a['horizon_weeks']} weeks ahead: {a['alert']:<9}"
+              f"model spike probability {_pct(a['model_probability']).strip()}")
+    print("  Grades: HIGH > ELEVATED > WATCH > LOW. In testing, HIGH weeks were followed by spikes most often.")
 
 
 def cmd_fetch_weather(args) -> None:
@@ -125,6 +160,13 @@ def cmd_fetch_news(args) -> None:
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     articles = ds.fetch_gkg_sampled(args.start, args.end, args.out, every_hours=args.every_hours)
     print(f"{len(articles)} articles in {args.out}")
+
+
+def cmd_fetch_news_doc(args) -> None:
+    commodities = args.commodities.split(",") if args.commodities else ds.COMMODITIES
+    articles = ds.fetch_news_doc(args.start, args.end, args.out, args.raw, commodities=commodities, pause=args.pause)
+    print(f"{len(articles)} articles in {args.out}")
+    print(articles.groupby("commodity").size().to_string())
 
 
 def cmd_enrich_news(args) -> None:
@@ -163,6 +205,9 @@ def main() -> None:
     run.add_argument("--reference", help="Reference price CSV for the cross-check: date, commodity, price")
     run.add_argument("--pink-sheet", help="World Bank Pink Sheet file or URL, or 'latest' to look up the current file")
     run.add_argument("--rule", default="either", choices=["threshold", "percentile", "either"])
+    run.add_argument("--start", default=None,
+                     help="First study week (default 2015-02-18, the start of GDELT news). Earlier weeks need "
+                          "earlier price and weather data; news features are left missing before 2015")
     run.add_argument("--llm", action="store_true", help="Use an LLM for agent reasoning (see --llm-backend)")
     run.add_argument("--llm-backend", default="anthropic", choices=["anthropic", "ollama"],
                      help="anthropic: Claude API (paid, needs a key); ollama: free local model")
@@ -186,6 +231,16 @@ def main() -> None:
     news.add_argument("--every-hours", type=int, default=6)
     news.add_argument("--out", default="data/gkg_articles.csv")
     news.set_defaults(func=cmd_fetch_news)
+
+    doc = sub.add_parser("fetch-news-doc",
+                         help="Download weekly headlines and daily tone from the free GDELT DOC API (2017 on)")
+    doc.add_argument("--start", default=ds.DOC_START)
+    doc.add_argument("--end", default=str(pd.Timestamp.today().date()))
+    doc.add_argument("--commodities", default="", help="Comma-separated, e.g. onion,wheat (default: all)")
+    doc.add_argument("--pause", type=float, default=15.0, help="Seconds between requests (GDELT asks for 5+; 15 avoids its throttle)")
+    doc.add_argument("--raw", default="data/doc_raw", help="Folder for the saved raw responses")
+    doc.add_argument("--out", default="data/doc_articles.csv")
+    doc.set_defaults(func=cmd_fetch_news_doc)
 
     enrich = sub.add_parser("enrich-news", help="Add FinBERT sentiment and BERTopic topics to an articles CSV")
     enrich.add_argument("--news", default="data/gkg_articles.csv")

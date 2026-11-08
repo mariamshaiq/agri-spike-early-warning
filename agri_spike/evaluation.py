@@ -68,6 +68,7 @@ def score_predictions(p: pd.DataFrame, far: float, ci: bool = False, boot: int =
         "precision": hits / flagged if flagged else np.nan,
         "recall": hits / positives if positives else np.nan,
         "false_alarm_rate": int((flag & (y == 0)).sum()) / negatives if negatives else np.nan,
+        "accuracy": float((flag == (y == 1)).mean()) if len(y) else np.nan,
     }
     if p["prob"].notna().all() and len(y):
         row["brier"] = float(brier_score_loss(y, p["prob"].to_numpy()))
