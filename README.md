@@ -41,7 +41,7 @@ Takes about 2 minutes (`--quick` is faster). Synthetic results only show that th
       ```bash
       python scripts/combine_news.py
       ```
-   The data used so far covers 2019 to October 2025 (slices 2019–2021, 2022, 2023–2025). Add `2015-02-18` to `2018-12-31` the same way.
+   The data used covers 18 February 2015 to October 2025 (slices 2015–2016, 2017–2018, 2019–2021, 2022, 2023–2025; 77,787 articles).
 
    Other routes, free and without an account but weaker:
    - GDELT DOC 2.0 API (2017 on, at most 250 articles per crop-week, heavily throttled; raw replies saved in `data/doc_raw`):
@@ -125,11 +125,11 @@ Optional flags:
 
 - **Rule-based agents do not test the research question.** They restate features the classifier already has, so comparing `multi_agent` with `no_agent` means something only with `--llm`.
 - **With `--llm`, only a sample of weeks uses the LLM,** which limits how much of the comparison reflects it. The submitted results used 120 calls (58 weeks of about 1,400 news weeks) and changed little. Raise `--llm-max-calls` for final results.
-- **News starts in 2019 in the current data,** so news effects are learned from 2019–2022 only. Weeks before news begins have missing news features, which are imputed.
+- **News starts in February 2015 (GDELT 2.0),** so with `--start 2005-01-01` the weeks before it have missing news features, which are imputed. Adding 2015–2018 news raised 2-week PR-AUC for the news sets from about 0.12 to 0.27–0.29 (above persistence at 0.13), but on only 10 test spike weeks, with wide intervals.
 - **Use BigQuery for final results, not sampled GDELT.** A real test on July 2022 to December 2023, scanning every 12 hours, read 1,093 files in 38 minutes and kept only 299 articles, so most commodity-weeks had one article or none. That is too few for the agents' two-source corroboration check.
 - **India filter:** GDELT codes both India and the US state of Indiana as "IN". The query and loader check the country field, so Indiana is excluded. Exports made with the first version of the query are repaired by `scripts/combine_news.py`.
 - **Event flags come from titles and URLs,** using keywords. On real headlines they also caught stories about other countries (a drought in Indonesia, floods in China) and politics ("Rice war in Karnataka"). Check a sample on your data (Sec 7).
 - **The BigQuery query scans about 3.1 TB** for 2015 to 2025, above the free sandbox's 1 TB a month, hence the slices. The DOC API route is free but caps results at 250 articles per crop-week, starts in 2017 and is heavily throttled.
-- **Arrivals are downloaded but used only to weight daily prices into weekly prices,** not yet as a feature.
+- **Arrivals are tested as a separate set, `price_weather_arrivals`** (four supply features compared with the crop's own past). On 2024–2025 they did not improve warnings overall (4-week PR-AUC 0.47 against 0.54 for price + weather), though onion's 1–2 week scores rose. They are kept out of the news and agent sets, so those stay comparable.
 - **Checked offline only:** live Claude calls and the AgMarkNet live feed. Groq, CEDA, Open-Meteo and the BigQuery exports have been run for real. See `tests/test_real_world_inputs.py` for what is checked offline.
 - **Weekly prices can shift when the mix of reporting mandis changes,** independent of any real price move. `coverage_log.csv` records coverage so this can be inspected.
