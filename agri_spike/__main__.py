@@ -147,10 +147,10 @@ def _print_summary(metrics: pd.DataFrame, alerts) -> None:
         r0 = g.iloc[0]
         print(f"{k} weeks ahead: {int(r0['rows'])} weeks, {int(r0['positives'])} spike weeks, "
               f"base rate {r0['base_rate']:.2f}, 'never alert' accuracy {_pct(1 - r0['base_rate'])}")
-        print(f"  {'model':<15}{'PR-AUC':>8}  {'90% interval':<13}{'precision':>10}{'recall':>8}{'false alarms':>14}{'accuracy':>10}")
+        print(f"  {'model':<23}{'PR-AUC':>8}  {'90% interval':<13}{'precision':>10}{'recall':>8}{'false alarms':>14}{'accuracy':>10}")
         for _, r in g.iterrows():
             ci = f"{r['pr_auc_lo']:.2f}-{r['pr_auc_hi']:.2f}" if pd.notna(r.get("pr_auc_lo")) else ""
-            print(f"  {r['feature_set']:<15}{r['pr_auc']:>8.3f}  {ci:<13}{_pct(r['precision']):>10}"
+            print(f"  {r['feature_set']:<23}{r['pr_auc']:>8.3f}  {ci:<13}{_pct(r['precision']):>10}"
                   f"{_pct(r['recall']):>8}{_pct(r['false_alarm_rate']):>14}{_pct(r.get('accuracy')):>10}")
         print()
     print("=== Latest alerts (most recent week in the price data) ===")

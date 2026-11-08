@@ -141,8 +141,10 @@ def weekly_prices(daily: pd.DataFrame, ffill_limit: int = 2) -> pd.DataFrame:
         g["forward_filled"] = g["raw_price"].isna() & g["price"].notna()
         g["long_gap"] = g["price"].isna()
         g[["n_mandis", "n_records"]] = g[["n_mandis", "n_records"]].fillna(0)
+        # Mean daily arrivals over the days reported that week; never forward-filled.
+        g["arrivals"] = (g["_w"] / g["n_records"].replace(0, np.nan)).where(g["_w"] > 0)
         frames.append(g.reset_index())
-    cols = ["week", "commodity", "price", "n_mandis", "n_records", "arrival_share",
+    cols = ["week", "commodity", "price", "n_mandis", "n_records", "arrival_share", "arrivals",
             "forward_filled", "long_gap"]
     return pd.concat(frames, ignore_index=True)[cols]
 

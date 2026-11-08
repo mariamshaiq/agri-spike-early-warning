@@ -19,6 +19,9 @@ PRICE_FEATURES = [
 SEASON_FEATURES = ["season_sin", "season_cos"]
 WEATHER_FEATURES = ["rain_total", "rain_anom", "rain_anom_4w", "tmean", "tmean_anom",
                     "tmax", "tmax_anom", "rain_anom_4w_z", "tmax_anom_z"]
+# Supply reaching markets. Built from log mean daily arrivals and compared with
+# the crop's own past, so slow changes in which markets report are absorbed.
+ARRIVAL_FEATURES = ["arr_chg_4w", "arr_yoy_4w", "arr_anom", "arr_anom_z"]
 NEWS_BASE = ["log_articles", "article_surge", "avg_tone", "tone_z"] + [f"event_{e}" for e in EVENTS]
 CONTEXT_FEATURES = ["global_ret_3m", "global_ret_12m"]
 AGENT_FEATURES = ["price_stance", "weather_stance", "news_stance", "agent_risk",
@@ -53,6 +56,14 @@ def _price_features(g: pd.DataFrame, horizons) -> pd.DataFrame:
     g["ret_4w_z"] = causal_z(g["ret_4w"])
     g["vol_4_z"] = causal_z(g["vol_4"])
     g["log_coverage"] = np.log1p(g["n_mandis"])
+    if "arrivals" in g and g["arrivals"].notna().sum() >= 104:
+        la = np.log(g["arrivals"].where(g["arrivals"] > 0))
+        recent = la.rolling(4, min_periods=2).mean()
+        g["arr_chg_4w"] = recent - recent.shift(4)            # last 4 weeks vs the 4 before
+        g["arr_yoy_4w"] = recent - recent.shift(52)           # vs the same 4 weeks a year earlier
+        same_week = pd.concat([la.shift(52 * y) for y in (1, 2, 3)], axis=1).mean(axis=1, skipna=True)
+        g["arr_anom"] = la - same_week                        # vs the same week in the past 3 years
+        g["arr_anom_z"] = causal_z(g["arr_anom"])
     for k in horizons:
         g[f"fwd_{k}"] = p.shift(-k) / p - 1
         g[f"trail_{k}"] = p.pct_change(k, fill_method=None)  # persistence baseline
@@ -112,6 +123,10 @@ def feature_sets(df: pd.DataFrame) -> dict[str, list[str]]:
     if "rain_anom" in df:
         current = current + WEATHER_FEATURES
         sets["price_weather"] = current
+        # A side branch: arrivals are compared with price + weather only, so the
+        # news and agent sets stay comparable with runs made before arrivals existed.
+        if "arr_anom" in df and df["arr_anom"].notna().any():
+            sets["price_weather_arrivals"] = current + ARRIVAL_FEATURES
     if all(c in df for c in CONTEXT_FEATURES):
         current = current + CONTEXT_FEATURES
     if "article_count" in df:

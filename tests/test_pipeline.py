@@ -60,13 +60,15 @@ def test_clean_prices_drops_bad_records_and_keeps_only_exact_commodities(tmp_pat
 
 # --- no look-ahead -----------------------------------------------------------
 
-@pytest.mark.parametrize("stream", ["prices", "weather", "articles"])
+@pytest.mark.parametrize("stream", ["prices", "weather", "articles", "arrivals"])
 def test_changing_the_future_never_changes_past_features(raw, stream):
     cutoff = pd.Timestamp("2018-06-03")  # a Sunday: the end of a week
     base = build(raw)
     prices, weather, articles = (t.copy() for t in raw)
     if stream == "prices":
         prices.loc[prices["date"] > cutoff, "modal_price"] *= 3
+    elif stream == "arrivals":
+        prices.loc[prices["date"] > cutoff, "arrivals"] *= 5
     elif stream == "weather":
         weather.loc[weather["date"] > cutoff, ["precip", "tmean", "tmax"]] += 50
     else:
@@ -78,7 +80,7 @@ def test_changing_the_future_never_changes_past_features(raw, stream):
     b = changed[changed["week"] <= cutoff].reset_index(drop=True)
     assert len(a) == len(b)
     sets = ft.feature_sets(base)
-    columns = sorted(set(sets["no_agent"]))
+    columns = sorted(set(sets["no_agent"]) | set(sets.get("price_weather_arrivals", [])))
     pd.testing.assert_frame_equal(a[columns], b[columns])
 
 
@@ -411,7 +413,7 @@ def test_full_rule_run_and_alerts(full_frame):
     cfg = Config(horizons=(4,))
     counts = pl.label_counts(full_frame, cfg)
     preds, models, _ = pl.run_rule(full_frame, "either", counts, cfg)
-    assert {"persistence", "price_only", "price_weather", "no_agent", "single_agent", "multi_agent"} == set(preds["feature_set"])
+    assert {"persistence", "price_only", "price_weather", "price_weather_arrivals", "no_agent", "single_agent", "multi_agent"} == set(preds["feature_set"])
     assert {"validation", "test", "holdout"} == set(preds["split"])
     multi = preds[(preds["feature_set"] == "multi_agent") & (preds["split"] == "test") & preds["y"].notna()]
     assert evaluation.pr_auc(multi["y"], multi["score"]) > 1.5 * multi["y"].mean()
@@ -419,3 +421,26 @@ def test_full_rule_run_and_alerts(full_frame):
     assert table.loc["HIGH", "spike_rate"] > table.loc["LOW", "spike_rate"]
     alerts = pl.latest_alerts(full_frame, "either", counts, models, "multi_agent", cfg)
     assert len(alerts) == 4 and all(a["rationale"] for a in alerts)
+
+
+def test_arrival_features_measure_supply_against_the_past():
+    weeks = pd.date_range("2015-01-04", periods=260, freq="W-SUN")
+    days = pd.date_range(weeks[0] - pd.Timedelta(days=6), weeks[-1], freq="D")
+    arrivals = np.full(len(days), 100.0)
+    arrivals[-28:] = 50.0  # supply halves in the last four weeks
+    daily = pd.DataFrame({"date": days, "commodity": "onion", "market": "All India", "modal_price": 1000.0,
+                          "min_price": np.nan, "max_price": np.nan, "arrivals": arrivals})
+    weekly = ds.weekly_prices(daily)
+    assert weekly["arrivals"].iloc[0] == pytest.approx(100.0)  # mean daily arrivals
+    frame = ft.build_features(weekly, cfg=Config())
+    last = frame.iloc[-1]
+    assert last["arr_anom"] == pytest.approx(np.log(0.5))      # vs the same week in earlier years
+    assert last["arr_yoy_4w"] == pytest.approx(np.log(0.5))    # vs the same 4 weeks a year earlier
+    assert last["arr_chg_4w"] == pytest.approx(np.log(0.5))    # vs the 4 weeks before
+    assert frame.iloc[-30]["arr_anom"] == pytest.approx(0.0)
+
+
+def test_arrivals_are_a_side_branch_of_price_and_weather(raw):
+    sets = ft.feature_sets(build(raw))
+    assert set(sets["price_weather_arrivals"]) - set(sets["price_weather"]) == set(ft.ARRIVAL_FEATURES)
+    assert not set(ft.ARRIVAL_FEATURES) & set(sets["no_agent"])
