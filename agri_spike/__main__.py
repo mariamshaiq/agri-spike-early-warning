@@ -53,10 +53,17 @@ def _build(args, cfg: Config):
 
     backend, mode = None, "rule-based"
     if args.llm:
-        from .llm import (DEFAULT_MODEL, GROQ_DEFAULT_MODEL, OLLAMA_DEFAULT_MODEL, AnthropicBackend,
-                          CachedBackend, GroqBackend, OllamaBackend)
+        from .llm import (DEFAULT_MODEL, GEMINI_DEFAULT_MODEL, GROQ_DEFAULT_MODEL, MISTRAL_DEFAULT_MODEL,
+                          OLLAMA_DEFAULT_MODEL, AnthropicBackend, CachedBackend, GeminiBackend, GroqBackend,
+                          MistralBackend, OllamaBackend)
 
-        if args.llm_backend == "ollama":
+        if args.llm_backend == "gemini":
+            model = args.llm_model or GEMINI_DEFAULT_MODEL
+            inner = GeminiBackend(model=model, seed=cfg.seed)
+        elif args.llm_backend == "mistral":
+            model = args.llm_model or MISTRAL_DEFAULT_MODEL
+            inner = MistralBackend(model=model, seed=cfg.seed)
+        elif args.llm_backend == "ollama":
             model = args.llm_model or OLLAMA_DEFAULT_MODEL
             inner = OllamaBackend(model=model, seed=cfg.seed)
         elif args.llm_backend == "groq":
@@ -74,6 +81,9 @@ def _build(args, cfg: Config):
         frame = agents.build_agent_features(frame, backend, cfg.llm_max_calls, cfg.seed)
         if backend is not None:
             log.info("LLM calls: %d new, %d cached, %d failed", backend.misses, backend.hits, backend.failures)
+            used = frame.loc[frame["llm_used"], "week"].dt.year
+            log.info("Weeks with an LLM verdict: %d (%d in test years %s)", len(used),
+                     int(used.isin(cfg.test_years).sum()), "/".join(map(str, cfg.test_years)))
     return frame, weekly, crosscheck, mode
 
 
@@ -225,7 +235,7 @@ def main() -> None:
                      help="First study week (default 2015-02-18, the start of GDELT news). Earlier weeks need "
                           "earlier price and weather data; news features are left missing before 2015")
     run.add_argument("--llm", action="store_true", help="Use an LLM for agent reasoning (see --llm-backend)")
-    run.add_argument("--llm-backend", default="anthropic", choices=["anthropic", "groq", "ollama"],
+    run.add_argument("--llm-backend", default="anthropic", choices=["anthropic", "gemini", "groq", "mistral", "ollama"],
                      help="anthropic: Claude API (paid, needs a key); groq: hosted open models (free tier, "
                           "needs GROQ_API_KEY); ollama: free local model")
     run.add_argument("--llm-model", default=None,

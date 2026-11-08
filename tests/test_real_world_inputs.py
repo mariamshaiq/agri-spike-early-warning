@@ -365,5 +365,61 @@ def test_groq_needs_a_key_and_stops_at_the_daily_limit(monkeypatch):
     monkeypatch.setenv("GROQ_API_KEY", "k")
     import requests
     monkeypatch.setattr(requests, "post", lambda *a, **k: _GroqReply(429, {"error": "Limit tokens per day (TPD)"}))
-    with pytest.raises(RuntimeError, match="daily limit"):
+    with pytest.raises(RuntimeError, match="usage limit"):
         llm.GroqBackend().complete_json("s", "u", llm.VERDICT_SCHEMA)
+
+
+def test_gemini_backend_uses_native_api_and_stops_at_the_daily_quota(monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="GEMINI_API_KEY"):
+        llm.GeminiBackend()
+    monkeypatch.setenv("GEMINI_API_KEY", "gk")
+    verdict = {"risk_score": 0.4, "confidence": 0.7, "rationale": "two sources", "discounted_claims": []}
+    ok = _GroqReply(200, {"candidates": [{"content": {"parts": [
+        {"text": "thinking...", "thought": True}, {"text": json.dumps(verdict)}]}}]})
+    minute = _GroqReply(429, {"error": {"status": "RESOURCE_EXHAUSTED", "details": [
+        {"quotaId": "GenerateRequestsPerMinutePerProjectPerModel-FreeTier"}, {"retryDelay": "7s"}]}})
+    sent, sleeps, replies = [], [], [minute, ok]
+    import requests
+    import time
+    monkeypatch.setattr(requests, "post", lambda url, json, headers, timeout: sent.append((url, json, headers))
+                        or replies.pop(0))
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+    out = llm.GeminiBackend().complete_json("sys", "user", llm.VERDICT_SCHEMA)
+    assert out["risk_score"] == 0.4 and len(sent) == 2
+    url, body, headers = sent[0]
+    assert url.endswith("/models/gemini-3.1-flash-lite:generateContent")
+    assert headers["x-goog-api-key"] == "gk" and "Authorization" not in headers
+    assert body["generationConfig"]["responseJsonSchema"] == llm.VERDICT_SCHEMA
+    assert body["generationConfig"]["temperature"] == 0 and body["systemInstruction"]["parts"][0]["text"] == "sys"
+    assert 8.0 in sleeps  # waited the server's retryDelay (7 s) plus 1
+    day = _GroqReply(429, {"error": {"details": [{"quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]}})
+    monkeypatch.setattr(requests, "post", lambda *a, **k: day)
+    with pytest.raises(RuntimeError, match="usage limit"):
+        llm.GeminiBackend().complete_json("s", "u", llm.VERDICT_SCHEMA)
+
+
+def test_mistral_backend_spaces_calls_and_sends_its_own_parameters(monkeypatch):
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="MISTRAL_API_KEY"):
+        llm.MistralBackend()
+    monkeypatch.setenv("MISTRAL_API_KEY", " mk ")
+    verdict = json.dumps({"risk_score": 0.2, "confidence": 0.5, "rationale": "no shortage", "discounted_claims": []})
+    sent, sleeps = [], []
+    import requests
+    import time
+    monkeypatch.setattr(requests, "post", lambda url, json, headers, timeout: sent.append((url, json, headers))
+                        or _groq_ok(verdict))
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+    backend = llm.MistralBackend()
+    assert backend.complete_json("s", "u", llm.VERDICT_SCHEMA)["risk_score"] == 0.2
+    assert backend.complete_json("s", "u", llm.VERDICT_SCHEMA)["risk_score"] == 0.2
+    url, body, headers = sent[0]
+    assert url == llm.MISTRAL_URL and headers["Authorization"] == "Bearer mk"
+    assert body["model"] == "mistral-large-latest" and body["random_seed"] == 42
+    assert "seed" not in body and "reasoning_effort" not in body and "include_reasoning" not in body
+    assert body["response_format"]["json_schema"]["strict"] is True
+    assert sleeps and max(sleeps) > 25  # second call waits to stay under 2 requests a minute
+    monkeypatch.setattr(requests, "post", lambda *a, **k: _GroqReply(429, {"message": "Monthly quota exceeded"}))
+    with pytest.raises(RuntimeError, match="usage limit"):
+        backend.complete_json("s", "u", llm.VERDICT_SCHEMA)

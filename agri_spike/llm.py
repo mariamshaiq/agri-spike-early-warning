@@ -132,58 +132,162 @@ class GroqBackend:
     replies (429) are waited out using the server's retry-after hint.
     """
 
+    NAME, KEY_ENV, KEY_PAGE = "Groq", "GROQ_API_KEY", "https://console.groq.com/keys"
+    MAX_ATTEMPTS = 6
+
     def __init__(self, model: str = GROQ_DEFAULT_MODEL, url: str = GROQ_URL, timeout: int = 120, seed: int = 42,
-                 reasoning_effort: str = "low", max_wait: float = 120.0):
+                 reasoning_effort: str = "low", max_wait: float = 120.0, min_interval: float = 0.0):
         import os
 
         import requests
 
         self._requests = requests
-        self.key = os.environ.get("GROQ_API_KEY", "").strip().strip('"').strip()
+        self.key = os.environ.get(self.KEY_ENV, "").strip().strip('"').strip()
         if not self.key:
-            raise RuntimeError("GROQ_API_KEY is not set. Create a key at https://console.groq.com/keys, then in "
-                               "PowerShell run:  $env:GROQ_API_KEY = \"<your key>\"")
+            raise RuntimeError(f"{self.KEY_ENV} is not set. Create a key at {self.KEY_PAGE}, then in "
+                               f"PowerShell run:  $env:{self.KEY_ENV} = \"<your key>\"")
         self.model, self.url, self.timeout, self.seed = model, url, timeout, seed
         self.reasoning_effort, self.max_wait = reasoning_effort, max_wait
+        self.min_interval, self._last_call = min_interval, 0.0
 
-    def complete_json(self, system: str, user: str, schema: dict) -> dict | None:
-        import time
-
-        requests = self._requests
-        body = {"model": self.model, "temperature": 0, "seed": self.seed, "max_completion_tokens": 4000,
+    def _body(self, system: str, user: str, schema: dict) -> dict:
+        return {"model": self.model, "temperature": 0, "seed": self.seed, "max_completion_tokens": 4000,
                 "reasoning_effort": self.reasoning_effort, "include_reasoning": False,
                 "response_format": {"type": "json_schema",
                                     "json_schema": {"name": "verdict", "strict": True, "schema": schema}},
                 "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
-        headers = {"Authorization": f"Bearer {self.key}", "Content-Type": "application/json"}
-        for attempt in range(6):
+
+    def _is_daily_limit(self, text: str) -> bool:
+        text = text.lower()
+        return "per day" in text or "tpd" in text or "rpd" in text
+
+    def _endpoint(self) -> str:
+        return self.url
+
+    def _headers(self) -> dict:
+        return {"Authorization": f"Bearer {self.key}", "Content-Type": "application/json"}
+
+    def _content(self, reply: dict) -> str:
+        return reply["choices"][0]["message"]["content"]
+
+    def _retry_after(self, r, attempt: int) -> float:
+        return float(r.headers.get("retry-after", 10 * (attempt + 1)))
+
+    def complete_json(self, system: str, user: str, schema: dict) -> dict | None:
+        import time
+
+        requests, name = self._requests, self.NAME
+        body, headers, url = self._body(system, user, schema), self._headers(), self._endpoint()
+        for attempt in range(self.MAX_ATTEMPTS):
+            pause = self._last_call + self.min_interval - time.monotonic()
+            if pause > 0:  # stay under a requests-per-minute limit instead of hitting 429s
+                time.sleep(pause)
+            self._last_call = time.monotonic()
             try:
-                r = requests.post(self.url, json=body, headers=headers, timeout=self.timeout)
+                r = requests.post(url, json=body, headers=headers, timeout=self.timeout)
             except requests.RequestException as exc:
-                log.warning("Groq request failed: %s", exc)
+                log.warning("%s request failed: %s", name, exc)
                 return None
             if r.status_code == 429:
-                wait = min(float(r.headers.get("retry-after", 10 * (attempt + 1))), self.max_wait)
-                if "per day" in r.text.lower() or "tpd" in r.text.lower() or "rpd" in r.text.lower():
-                    raise RuntimeError(f"Groq daily limit reached; answers so far are cached. Rerun tomorrow. "
-                                       f"({r.text[:200]})")
-                log.info("Groq rate limit; waiting %.0f s", wait)
+                if self._is_daily_limit(r.text):
+                    raise RuntimeError(f"{name} usage limit reached; answers so far are cached. Rerun later "
+                                       f"with the same --out. ({r.text[:200]})")
+                wait = min(self._retry_after(r, attempt), self.max_wait)
+                log.info("%s rate limit; waiting %.0f s", name, wait)
                 time.sleep(wait)
                 continue
             break
         if r.status_code in (401, 403):
-            raise RuntimeError(f"Groq rejected the API key ({r.status_code}). Check GROQ_API_KEY.")
+            raise RuntimeError(f"{name} rejected the API key ({r.status_code}). Check {self.KEY_ENV}.")
         if r.status_code == 404:
-            raise RuntimeError(f"Groq has no model '{self.model}'.")
+            raise RuntimeError(f"{name} has no model '{self.model}'.")
         if not r.ok:
-            log.warning("Groq error %s: %s", r.status_code, r.text[:200])
+            log.warning("%s error %s: %s", name, r.status_code, r.text[:200])
             return None
         try:
-            result = json.loads(r.json()["choices"][0]["message"]["content"])
+            result = json.loads(self._content(r.json()))
         except (KeyError, IndexError, TypeError, ValueError) as exc:
-            log.warning("Groq returned unreadable JSON: %s", exc)
+            log.warning("%s returned unreadable JSON: %s", name, exc)
             return None
         return _validated(result, schema)
+
+
+GEMINI_DEFAULT_MODEL = "gemini-3.1-flash-lite"
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+
+
+class GeminiBackend(GroqBackend):
+    """Google Gemini models (https://aistudio.google.com), with JSON-schema output.
+
+    The free tier needs no card; limits are per minute and per day and are shown on
+    AI Studio's Rate Limit page. Calls are spaced ``min_interval`` seconds apart to stay
+    under the per-minute limit; the daily limit stops the run cleanly. Reads the key
+    from GEMINI_API_KEY.
+    """
+
+    NAME, KEY_ENV, KEY_PAGE = "Gemini", "GEMINI_API_KEY", "https://aistudio.google.com/api-keys"
+    MAX_ATTEMPTS = 8
+
+    def __init__(self, model: str = GEMINI_DEFAULT_MODEL, url: str = GEMINI_URL, timeout: int = 120,
+                 seed: int = 42, max_wait: float = 120.0, min_interval: float = 5.0):
+        super().__init__(model=model, url=url, timeout=timeout, seed=seed, max_wait=max_wait,
+                         min_interval=min_interval)
+
+    def _endpoint(self) -> str:
+        return self.url.format(model=self.model)
+
+    def _headers(self) -> dict:
+        return {"x-goog-api-key": self.key, "Content-Type": "application/json"}
+
+    def _body(self, system: str, user: str, schema: dict) -> dict:
+        return {"systemInstruction": {"parts": [{"text": system}]},
+                "contents": [{"role": "user", "parts": [{"text": user}]}],
+                "generationConfig": {"temperature": 0, "seed": self.seed, "maxOutputTokens": 2000,
+                                     "responseMimeType": "application/json", "responseJsonSchema": schema}}
+
+    def _content(self, reply: dict) -> str:
+        parts = reply["candidates"][0]["content"]["parts"]
+        return "".join(p.get("text", "") for p in parts if not p.get("thought"))
+
+    def _is_daily_limit(self, text: str) -> bool:
+        return "perday" in text.lower().replace(" ", "").replace("_", "")
+
+    def _retry_after(self, r, attempt: int) -> float:
+        import re
+
+        match = re.search(r'"retryDelay":\s*"(\d+(?:\.\d+)?)s"', r.text)
+        return float(match.group(1)) + 1 if match else 10.0 * (attempt + 1)
+
+
+MISTRAL_DEFAULT_MODEL = "mistral-large-latest"
+MISTRAL_URL = "https://api.mistral.ai/v1/chat/completions"
+
+
+class MistralBackend(GroqBackend):
+    """Mistral models (https://console.mistral.ai), with strict JSON-schema output.
+
+    The free "Experiment" plan needs no card (phone check only). Its main limit is
+    requests per minute, so calls are spaced ``min_interval`` seconds apart (31 s fits
+    2 a minute). Reads the key from the MISTRAL_API_KEY environment variable.
+    """
+
+    NAME, KEY_ENV, KEY_PAGE = "Mistral", "MISTRAL_API_KEY", "https://console.mistral.ai/api-keys"
+    MAX_ATTEMPTS = 10
+
+    def __init__(self, model: str = MISTRAL_DEFAULT_MODEL, url: str = MISTRAL_URL, timeout: int = 120,
+                 seed: int = 42, max_wait: float = 120.0, min_interval: float = 31.0):
+        super().__init__(model=model, url=url, timeout=timeout, seed=seed, max_wait=max_wait,
+                         min_interval=min_interval)
+
+    def _body(self, system: str, user: str, schema: dict) -> dict:
+        return {"model": self.model, "temperature": 0, "random_seed": self.seed, "max_tokens": 2000,
+                "response_format": {"type": "json_schema",
+                                    "json_schema": {"name": "verdict", "strict": True, "schema": schema}},
+                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
+
+    def _is_daily_limit(self, text: str) -> bool:
+        text = text.lower()
+        return "month" in text or "quota" in text
 
 
 def _validated(result, schema: dict) -> dict | None:

@@ -1,8 +1,8 @@
 """Calibrated-uncertainty layer (Sec 4.3).
 
 Weighted, class-conditional split conformal classification. Time series break
-exchangeability, so calibration points are weighted by recency (the non-exchangeable
-approach that [9], [12] build on), and coverage is always checked empirically.
+exchangeability, so calibration points are weighted by recency (weighted, non-exchangeable
+conformal prediction), and coverage is always checked empirically.
 
 Each class has its own calibration scores because spikes are rare. This gives the
 two error rates a decision-maker trades off:

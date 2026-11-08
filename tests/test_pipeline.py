@@ -413,7 +413,7 @@ def test_full_rule_run_and_alerts(full_frame):
     cfg = Config(horizons=(4,))
     counts = pl.label_counts(full_frame, cfg)
     preds, models, _ = pl.run_rule(full_frame, "either", counts, cfg)
-    assert {"persistence", "price_only", "price_weather", "price_weather_arrivals", "no_agent", "single_agent", "multi_agent"} == set(preds["feature_set"])
+    assert {"persistence", "crop_only", "price_only", "price_weather", "price_weather_arrivals", "no_agent", "single_agent", "multi_agent"} == set(preds["feature_set"])
     assert {"validation", "test", "holdout"} == set(preds["split"])
     multi = preds[(preds["feature_set"] == "multi_agent") & (preds["split"] == "test") & preds["y"].notna()]
     assert evaluation.pr_auc(multi["y"], multi["score"]) > 1.5 * multi["y"].mean()

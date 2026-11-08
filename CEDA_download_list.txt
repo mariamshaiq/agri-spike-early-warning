@@ -1,3 +1,8 @@
+SUPERSEDED (Nov 2026): NOT USED FOR THE RESULTS.
+Prices now come from scripts/fetch_ceda.py, which downloads All-India daily prices and
+arrivals from the CEDA API (see README, "Run on real data"). This manual per-market
+download list is kept only as a record of the first approach.
+
 CEDA DATA DOWNLOAD LIST - Agri Spike Early Warning project
 ==========================================================
 

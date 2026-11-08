@@ -118,7 +118,9 @@ def build_features(weekly_price: pd.DataFrame, weather: pd.DataFrame | None = No
 def feature_sets(df: pd.DataFrame) -> dict[str, list[str]]:
     """Layer ablations of Sec 4.5. Sets whose data stream is absent are left out."""
     base = PRICE_FEATURES + SEASON_FEATURES + COMMODITY_DUMMIES
-    sets = {"price_only": base}
+    # crop_only: the crop indicators alone, so each crop scores its own spike rate.
+    # A model must beat this to show it does more than know which crops are volatile.
+    sets = {"crop_only": COMMODITY_DUMMIES, "price_only": base}
     current = base
     if "rain_anom" in df:
         current = current + WEATHER_FEATURES

@@ -13,8 +13,10 @@ class Region:
     lon: float
 
 
-# Sec 5.1 scope. Regions are representative producing districts: review them
-# against current crop-production statistics before final results.
+# Sec 5.1 scope. Representative producing districts, one in each of three major
+# producing states per crop; not ranked. Only Agra (top UP potato district, 2022-23)
+# was confirmed from a source; district-level rankings are in the Ministry of
+# Agriculture's Horticultural Statistics at a Glance (onion, potato) and DES data.
 REGIONS: dict[str, tuple[Region, ...]] = {
     "onion": (
         Region("Nashik_MH", 20.00, 74.00),
@@ -43,14 +45,15 @@ COMMODITIES = tuple(REGIONS)
 # "Onion Green", "Sweet Potato", "Wheat Atta" and "Rice Bran" stay out.
 COMMODITY_LABELS = {c: {c} for c in COMMODITIES}
 
-# Sec 7 regime risk: annotation only, never a model input. Dates are from
-# general knowledge: check them against official notifications before citing.
+# Sec 7 regime risk: annotation only, never a model input. Checked in Nov 2026
+# against the notification texts (via mirrors of the official notices).
 POLICY_EVENTS = (
-    ("2019-09-29", "onion", "Onion export ban"),
-    ("2020-09-14", "onion", "Onion export ban"),
-    ("2022-05-13", "wheat", "Wheat export ban"),
-    ("2023-07-20", "rice", "Non-basmati white rice export ban"),
-    ("2023-08-19", "onion", "40% onion export duty"),
+    ("2019-09-29", "onion", "Onion export ban"),                   # DGFT Notification 21/2015-20
+    ("2020-09-14", "onion", "Onion export ban"),                   # DGFT Notification 31/2015-20
+    ("2022-05-13", "wheat", "Wheat export ban"),                   # DGFT Notification 06/2015-20
+    ("2023-07-20", "rice", "Non-basmati white rice export ban"),   # DGFT Notification 20/2023
+    ("2023-08-19", "onion", "40% onion export duty"),              # Customs Notification 48/2023
+    # News reports only; may be dated 7 Dec (issued late on 7 Dec). Confirm on the DGFT site.
     ("2023-12-08", "onion", "Onion export ban"),
 )
 

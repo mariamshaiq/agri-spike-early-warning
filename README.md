@@ -77,10 +77,16 @@ Takes about 2 minutes (`--quick` is faster). Synthetic results only show that th
 | Backend | Model (default) | Cost | Setup |
 |---|---|---|---|
 | `groq` | `openai/gpt-oss-120b` | Free tier, no card (about 120 calls a day for this pipeline); paid tier about $1–3 for a full run | Create a key at https://console.groq.com/keys, then in PowerShell: `$env:GROQ_API_KEY = "<key>"` (no space after the quote) |
+| `gemini` | `gemini-3.1-flash-lite` | Free tier, no card: 500 requests a day and about 15 a minute (check AI Studio's Rate Limit page); calls are spaced 5 s apart. A full trial takes about a week of daily runs | Create a key at https://aistudio.google.com/api-keys, then in PowerShell: `$env:GEMINI_API_KEY = "<key>"` |
+| `mistral` | `mistral-large-latest` | Needs a paid plan for API keys; calls are spaced 31 s apart for its 2-a-minute limit | Create a key at https://console.mistral.ai/api-keys, then in PowerShell: `$env:MISTRAL_API_KEY = "<key>"` |
 | `anthropic` | `claude-opus-5-5` | Paid, about $0.02 a call | `pip install anthropic` and an Anthropic API key |
 | `ollama` | `qwen2.5:3b` | Free, local | Install [Ollama](https://ollama.com), then `ollama pull qwen2.5:3b`. About 4.5 minutes a call on a laptop without a GPU |
 
-`--llm-max-calls` sets the budget: half the calls go to the multi-agent prompt and half to the single-agent prompt, so 120 calls cover 60 weeks. A full trial on every news week needs about 2,000–3,000 calls. On Groq's free tier, run the same command each day with a large `--llm-max-calls` and the same `--out`; it stops cleanly at the daily limit and continues from the cache the next day.
+`--llm-max-calls` sets the budget: half the calls go to the multi-agent prompt and half to the single-agent prompt, so 120 calls cover 60 weeks. A full trial on every news week needs about 2,000–3,000 calls. On Groq's free tier, run the same command each day with a large `--llm-max-calls` and the same `--out`; it stops cleanly at the daily limit and continues from the cache the next day. Gemini's free tier allows about four times as many calls a day; the full trial is run with it, once a day until every news week is covered:
+```bash
+python -m agri_spike run --prices data/prices_all.csv --weather data/weather_daily_2004_2025.csv --news data/news_articles.csv --start 2005-01-01 --llm --llm-backend gemini --llm-max-calls 6000 --out outputs/all_2005_llm_full
+```
+Use the same `--out` every day. Keep one model per output folder, so results are not a mix of models.
 
 Never put an API key in code, commits or screenshots.
 
@@ -92,7 +98,7 @@ Optional flags:
 | `--reference FILE` | Price cross-check, for example DCA retail. Columns: `date, commodity, price` |
 | `--start DATE` | First study week. Default 2015-02-18 (start of GDELT 2.0); `2005-01-01` uses the longer CEDA history, which rice and wheat need |
 | `--llm` | LLM agent reasoning (see LLM agents above). Capped by `--llm-max-calls`, cached in `<out>/llm_cache` |
-| `--llm-backend groq\|anthropic\|ollama` | Which LLM service to use; default `anthropic` |
+| `--llm-backend gemini\|groq\|mistral\|anthropic\|ollama` | Which LLM service to use; default `anthropic` |
 | `--llm-model NAME` | Override the backend's default model |
 | `--rule threshold\|percentile\|either` | Primary spike rule |
 
@@ -119,12 +125,12 @@ Optional flags:
 - **Fallback:** a commodity with under 15 training positives or 3 episodes moves to the percentile rule, then is dropped. Fallbacks are listed in the report.
 - **Conformal:** written directly rather than with MAPIE, for class-conditional recency-weighted p-values. Decay is 0.995 per week, over a 104-week calibration block.
 - **Alert grades:** HIGH and ELEVATED reject "no spike" at the 10% and 20% levels, LOW rejects "spike" at 20%, and WATCH is everything else.
-- **Producing regions and policy-event dates:** in `config.py`, from general knowledge. Check both before publishing.
+- **Producing regions and policy-event dates:** in `config.py`. Five event dates were checked against the DGFT and Customs notification texts (numbers in the comments); the December 2023 onion ban date comes from news reports. The districts are representative, one per major producing state, not ranked; only Agra was confirmed from a source.
 
 ## Known limits
 
 - **Rule-based agents do not test the research question.** They restate features the classifier already has, so comparing `multi_agent` with `no_agent` means something only with `--llm`.
-- **With `--llm`, only a sample of weeks uses the LLM,** which limits how much of the comparison reflects it. The submitted results used 120 calls (58 weeks of about 1,400 news weeks) and changed little. Raise `--llm-max-calls` for final results.
+- **With `--llm`, only a sample of weeks uses the LLM,** which limits how much of the comparison reflects it. The first sample used 120 calls on 60 of 690 eligible weeks (news from 2019); the LLM's verdict was used for 56 of them, only 18 in the test years, and results changed little. With news from 2015 there are 986 eligible crop-weeks (about 1,970 calls), so `--llm-max-calls 2000` or more covers all of them. The run logs how many LLM weeks fall in the test years.
 - **News starts in February 2015 (GDELT 2.0),** so with `--start 2005-01-01` the weeks before it have missing news features, which are imputed. Adding 2015–2018 news raised 2-week PR-AUC for the news sets from about 0.12 to 0.27–0.29 (above persistence at 0.13), but on only 10 test spike weeks, with wide intervals.
 - **Use BigQuery for final results, not sampled GDELT.** A real test on July 2022 to December 2023, scanning every 12 hours, read 1,093 files in 38 minutes and kept only 299 articles, so most commodity-weeks had one article or none. That is too few for the agents' two-source corroboration check.
 - **India filter:** GDELT codes both India and the US state of Indiana as "IN". The query and loader check the country field, so Indiana is excluded. Exports made with the first version of the query are repaired by `scripts/combine_news.py`.
@@ -132,4 +138,7 @@ Optional flags:
 - **The BigQuery query scans about 3.1 TB** for 2015 to 2025, above the free sandbox's 1 TB a month, hence the slices. The DOC API route is free but caps results at 250 articles per crop-week, starts in 2017 and is heavily throttled.
 - **Arrivals are tested as a separate set, `price_weather_arrivals`** (four supply features compared with the crop's own past). On 2024–2025 they did not improve warnings overall (4-week PR-AUC 0.47 against 0.54 for price + weather), though onion's 1–2 week scores rose. They are kept out of the news and agent sets, so those stay comparable.
 - **Checked offline only:** live Claude calls and the AgMarkNet live feed. Groq, CEDA, Open-Meteo and the BigQuery exports have been run for real. See `tests/test_real_world_inputs.py` for what is checked offline.
-- **Weekly prices can shift when the mix of reporting mandis changes,** independent of any real price move. `coverage_log.csv` records coverage so this can be inspected.
+- **Weekly prices can shift when the mix of reporting mandis changes,** independent of any real price move. With All-India prices this can't be detected: the market count is always 1, so `coverage_log.csv` and the `log_coverage` feature only mark forward-filled (stale) weeks.
+- **Rice and wheat "spikes" are small rises.** Their top-5% cut-offs are 2–6%, against 12–47% for onion and potato.
+- **Optional modules not used in the results:** `--pink-sheet`, `enrich-news` (FinBERT, BERTopic) and `--reference`.
+- **The 2023 policy-event check is a sanity check,** not evidence: 2023 is the year used to choose models.
