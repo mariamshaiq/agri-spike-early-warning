@@ -8,6 +8,7 @@ articles  date, commodity, source, tone, title, event_<name> (0/1)
 """
 from __future__ import annotations
 
+import html
 import io
 import json
 import logging
@@ -275,7 +276,19 @@ _SUPPLY_RE = re.compile(
     r"inflation|stock|procure|drought|flood|monsoon|AGRICULTURE", re.I)
 # Marketplace listings such as "Buy Normal Wheat from Bhojpur at Wholesale Price of Rs 30/Kg".
 _LISTING_RE = re.compile(r"^\s*buy\b.*\bat wholesale price", re.I)
+# Paid market-research releases ("Rice Protein Market Size to Reach USD 436 Million").
+_PRESS_RELEASE_RE = re.compile(r"market\s+(size|share|report|research|analysis|growth|forecast|trends|outlook)\b|"
+                               r"\bCAGR\b|\bUSD\s*[\d.,]+\s*(billion|million|bn|mn)\b", re.I)
 _TITLE_RE = re.compile(r"<PAGE_TITLE>(.*?)</PAGE_TITLE>", re.S)
+# India as the location's country (third field). A bare "#IN#" also matches the
+# US state of Indiana, whose GKG feature id is "IN".
+_INDIA_LOCATION_RE = re.compile(r"(^|;)\d#[^#]*#IN#")
+# Exports from gkg_bigquery_sql() filter on country in BigQuery and carry this marker.
+INDIA_FILTERED = "COUNTRY#IN#"
+
+
+def _skip_title(title: str) -> bool:
+    return bool(_LISTING_RE.search(title) or _PRESS_RELEASE_RE.search(title))
 
 GKG_COLS = {3: "SourceCommonName", 4: "DocumentIdentifier", 8: "V2Themes", 10: "V2Locations",
             15: "V2Tone", 1: "DATE", 26: "Extras"}
@@ -292,11 +305,11 @@ def articles_from_gkg(gkg: pd.DataFrame) -> pd.DataFrame:
     rows = []
     for rec in gkg.itertuples(index=False):
         locations, url = str(rec.V2Locations), str(rec.DocumentIdentifier)
-        if "#IN#" not in locations:
+        if locations != INDIA_FILTERED and not _INDIA_LOCATION_RE.search(locations):
             continue
         match = _TITLE_RE.search(str(rec.Extras))
-        title = match.group(1).strip() if match else ""
-        if _LISTING_RE.search(title):
+        title = " ".join(html.unescape(match.group(1)).split()) if match else ""
+        if _skip_title(title):
             continue
         subject = f"{title} {url}"
         if not _SUPPLY_RE.search(f"{subject} {rec.V2Themes}"):
@@ -380,11 +393,15 @@ def gkg_bigquery_sql(start: str = "2015-02-18", end: str = "2026-12-31") -> str:
     """Query for the full GKG. Export the result to CSV, then use load_gkg_export."""
     word = r"(^|[^a-z])(onions?|potato(es)?|rice|wheat)([^a-z]|$)"
     title_word = r"<page_title>([^<]*[^a-z<])?(onions?|potato(es)?|rice|wheat)([^a-z]|$)"
+    india = r"(^|;)[0-9]#[^#]*#IN#"
     return f"""-- Check the bytes scanned estimate against the BigQuery free tier before running.
-SELECT DATE, SourceCommonName, DocumentIdentifier, V2Themes, V2Locations, V2Tone, Extras
+-- About 0.26 TB per year of GKG: the free sandbox allows 1 TB a month, so query up to about 3 years at a time.
+SELECT DATE, SourceCommonName, DocumentIdentifier, V2Themes,
+  '{INDIA_FILTERED}' AS V2Locations, V2Tone,
+  CONCAT('<PAGE_TITLE>', IFNULL(REGEXP_EXTRACT(Extras, r'<PAGE_TITLE>(.*?)</PAGE_TITLE>'), ''), '</PAGE_TITLE>') AS Extras
 FROM `gdelt-bq.gdeltv2.gkg_partitioned`
 WHERE _PARTITIONTIME BETWEEN TIMESTAMP('{start}') AND TIMESTAMP('{end}')
-  AND V2Locations LIKE '%#IN#%'
+  AND REGEXP_CONTAINS(V2Locations, r'{india}')
   AND (REGEXP_CONTAINS(LOWER(DocumentIdentifier), r'{word}')
        OR REGEXP_CONTAINS(LOWER(Extras), r'{title_word}'))
 """
@@ -534,7 +551,7 @@ def articles_from_doc(items: list[dict], commodity: str, tone_by_day: dict | Non
     rows, seen = [], set()
     for item in items:
         url, title = str(item.get("url", "")), " ".join(str(item.get("title", "")).split())
-        if url in seen or _LISTING_RE.search(title):
+        if url in seen or _skip_title(title):
             continue
         subject = f"{title} {url}"
         if not (_COMMODITY_RE[commodity].search(subject) and _SUPPLY_RE.search(subject)):

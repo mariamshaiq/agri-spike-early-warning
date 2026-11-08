@@ -79,8 +79,10 @@ def test_bigquery_regexes_find_the_right_rows():
     """Runs the query's patterns here. Confirms the patterns, not the query on BigQuery."""
     sql = ds.gkg_bigquery_sql("2023-01-01", "2023-12-31")
     patterns = re.findall(r"r'([^']+)'", sql)
-    assert len(patterns) == 2 and "TIMESTAMP('2023-12-31')" in sql
-    url, title = (re.compile(p) for p in patterns)
+    assert len(patterns) == 4 and "TIMESTAMP('2023-12-31')" in sql
+    _, india, url, title = (re.compile(p) for p in patterns)
+    assert india.search("1#India#IN#IN##21#78#IN#") and india.search("4#Delhi, India#IN#IN07#28.6#77.2#-2106102#")
+    assert not india.search("2#Indiana, United States#US#USIN##39.8#-86.2#IN#")  # Indiana's feature id is IN
     assert url.search("https://x.in/onion-prices-rise") and url.search("https://x.in/news/wheat")
     assert not url.search("https://x.in/price-of-gold") and not url.search("https://x.in/enterprise")
     assert title.search("<page_title>govt bans onion exports</page_title>")
@@ -311,3 +313,13 @@ def test_doc_fetch_retries_caches_and_feeds_weekly_news(monkeypatch, tmp_path):
 
     weekly = ds.weekly_news(ds.load_articles_csv(tmp_path / "a.csv"))
     assert weekly["article_count"].iloc[0] == 1 and "Onion prices soar" in weekly["headlines"].iloc[0]
+
+
+def test_india_filter_ignores_indiana_and_decodes_titles():
+    rows = [_gkg("Wheat harvest underway in Indiana"), _gkg("&#x92A;&#x94D;&#x92F;&#x93E;&#x91C; prices", url="https://x.in/onion-price"),
+            _gkg("Rice Protein Market Size to Reach USD 436 Million by 2030")]
+    rows[0]["V2Locations"] = "2#Indiana, United States#US#USIN##39.8#-86.2#IN#"
+    out = ds.articles_from_gkg(pd.DataFrame(rows))
+    assert out["title"].tolist() == ["प्याज prices"]  # Hindi decoded; Indiana and press release dropped
+    marked = dict(_gkg("Govt bans onion exports"), V2Locations=ds.INDIA_FILTERED)
+    assert len(ds.articles_from_gkg(pd.DataFrame([marked]))) == 1  # rows pre-filtered in BigQuery
