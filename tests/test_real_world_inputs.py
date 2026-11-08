@@ -323,3 +323,47 @@ def test_india_filter_ignores_indiana_and_decodes_titles():
     assert out["title"].tolist() == ["प्याज prices"]  # Hindi decoded; Indiana and press release dropped
     marked = dict(_gkg("Govt bans onion exports"), V2Locations=ds.INDIA_FILTERED)
     assert len(ds.articles_from_gkg(pd.DataFrame([marked]))) == 1  # rows pre-filtered in BigQuery
+
+
+# ---- Groq backend (hosted open models) ----
+
+class _GroqReply:
+    def __init__(self, status, payload, headers=None):
+        self.status_code, self._payload, self.headers = status, payload, headers or {}
+        self.ok, self.text = status < 400, json.dumps(payload)
+
+    def json(self):
+        return self._payload
+
+
+def _groq_ok(content):
+    return _GroqReply(200, {"choices": [{"message": {"role": "assistant", "content": content}}]})
+
+
+def test_groq_backend_sends_strict_schema_and_waits_out_rate_limits(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "test-key")
+    sent, replies = [], [_GroqReply(429, {"error": "rate limit: tokens per minute"}, {"retry-after": "2"}),
+                         _groq_ok(json.dumps({"risk_score": 0.7, "confidence": 0.6, "rationale": "ban reported",
+                                              "discounted_claims": []}))]
+    import requests
+    monkeypatch.setattr(requests, "post", lambda url, json, headers, timeout: sent.append((json, headers)) or replies.pop(0))
+    import time
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+    out = llm.GroqBackend().complete_json("sys", "user", llm.VERDICT_SCHEMA)
+    assert out["risk_score"] == 0.7 and len(sent) == 2
+    body, headers = sent[0]
+    assert body["response_format"]["json_schema"]["strict"] is True
+    assert body["response_format"]["json_schema"]["schema"] == llm.VERDICT_SCHEMA
+    assert body["model"] == "openai/gpt-oss-120b" and body["temperature"] == 0
+    assert headers["Authorization"] == "Bearer test-key"
+
+
+def test_groq_needs_a_key_and_stops_at_the_daily_limit(monkeypatch):
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="GROQ_API_KEY"):
+        llm.GroqBackend()
+    monkeypatch.setenv("GROQ_API_KEY", "k")
+    import requests
+    monkeypatch.setattr(requests, "post", lambda *a, **k: _GroqReply(429, {"error": "Limit tokens per day (TPD)"}))
+    with pytest.raises(RuntimeError, match="daily limit"):
+        llm.GroqBackend().complete_json("s", "u", llm.VERDICT_SCHEMA)

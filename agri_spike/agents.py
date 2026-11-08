@@ -164,9 +164,11 @@ def build_agent_features(df: pd.DataFrame, backend: LLMBackend | None = None, ma
 
     if backend is not None:
         # Cost control (Sec 6): a seeded sample of the weeks that need judgement.
+        # Only weeks with news coverage: reading headlines is what the LLM adds.
         triggered = [i for i, r in enumerate(results)
-                     if r["agent_corroborated"] + r["agent_uncorroborated"] > 0
-                     or r["agent_disagreement"] > LLM_DISAGREEMENT_TRIGGER]
+                     if not pd.isna(records[i].get("article_count", np.nan))
+                     and (r["agent_corroborated"] + r["agent_uncorroborated"] > 0
+                          or r["agent_disagreement"] > LLM_DISAGREEMENT_TRIGGER)]
         rng = np.random.default_rng(seed)
         chosen = rng.permutation(triggered)[:max_calls // 2]
         for i in chosen:

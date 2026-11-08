@@ -120,6 +120,72 @@ class OllamaBackend:
         return _validated(result, schema)
 
 
+GROQ_DEFAULT_MODEL = "openai/gpt-oss-120b"
+GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+
+
+class GroqBackend:
+    """Open-weight models hosted by Groq (https://console.groq.com), with strict JSON-schema output.
+
+    Has a free tier with no card (limits per minute and per day; see your account's
+    limits page). Reads the key from the GROQ_API_KEY environment variable. Rate-limit
+    replies (429) are waited out using the server's retry-after hint.
+    """
+
+    def __init__(self, model: str = GROQ_DEFAULT_MODEL, url: str = GROQ_URL, timeout: int = 120, seed: int = 42,
+                 reasoning_effort: str = "low", max_wait: float = 120.0):
+        import os
+
+        import requests
+
+        self._requests = requests
+        self.key = os.environ.get("GROQ_API_KEY", "").strip().strip('"').strip()
+        if not self.key:
+            raise RuntimeError("GROQ_API_KEY is not set. Create a key at https://console.groq.com/keys, then in "
+                               "PowerShell run:  $env:GROQ_API_KEY = \"<your key>\"")
+        self.model, self.url, self.timeout, self.seed = model, url, timeout, seed
+        self.reasoning_effort, self.max_wait = reasoning_effort, max_wait
+
+    def complete_json(self, system: str, user: str, schema: dict) -> dict | None:
+        import time
+
+        requests = self._requests
+        body = {"model": self.model, "temperature": 0, "seed": self.seed, "max_completion_tokens": 4000,
+                "reasoning_effort": self.reasoning_effort, "include_reasoning": False,
+                "response_format": {"type": "json_schema",
+                                    "json_schema": {"name": "verdict", "strict": True, "schema": schema}},
+                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
+        headers = {"Authorization": f"Bearer {self.key}", "Content-Type": "application/json"}
+        for attempt in range(6):
+            try:
+                r = requests.post(self.url, json=body, headers=headers, timeout=self.timeout)
+            except requests.RequestException as exc:
+                log.warning("Groq request failed: %s", exc)
+                return None
+            if r.status_code == 429:
+                wait = min(float(r.headers.get("retry-after", 10 * (attempt + 1))), self.max_wait)
+                if "per day" in r.text.lower() or "tpd" in r.text.lower() or "rpd" in r.text.lower():
+                    raise RuntimeError(f"Groq daily limit reached; answers so far are cached. Rerun tomorrow. "
+                                       f"({r.text[:200]})")
+                log.info("Groq rate limit; waiting %.0f s", wait)
+                time.sleep(wait)
+                continue
+            break
+        if r.status_code in (401, 403):
+            raise RuntimeError(f"Groq rejected the API key ({r.status_code}). Check GROQ_API_KEY.")
+        if r.status_code == 404:
+            raise RuntimeError(f"Groq has no model '{self.model}'.")
+        if not r.ok:
+            log.warning("Groq error %s: %s", r.status_code, r.text[:200])
+            return None
+        try:
+            result = json.loads(r.json()["choices"][0]["message"]["content"])
+        except (KeyError, IndexError, TypeError, ValueError) as exc:
+            log.warning("Groq returned unreadable JSON: %s", exc)
+            return None
+        return _validated(result, schema)
+
+
 def _validated(result, schema: dict) -> dict | None:
     """Small models occasionally drift from the schema: check keys and clamp scores to [0, 1]."""
     if not isinstance(result, dict) or not all(k in result for k in schema.get("required", [])):

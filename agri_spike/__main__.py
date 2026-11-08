@@ -44,11 +44,15 @@ def _build(args, cfg: Config):
 
     backend, mode = None, "rule-based"
     if args.llm:
-        from .llm import DEFAULT_MODEL, OLLAMA_DEFAULT_MODEL, AnthropicBackend, CachedBackend, OllamaBackend
+        from .llm import (DEFAULT_MODEL, GROQ_DEFAULT_MODEL, OLLAMA_DEFAULT_MODEL, AnthropicBackend,
+                          CachedBackend, GroqBackend, OllamaBackend)
 
         if args.llm_backend == "ollama":
             model = args.llm_model or OLLAMA_DEFAULT_MODEL
             inner = OllamaBackend(model=model, seed=cfg.seed)
+        elif args.llm_backend == "groq":
+            model = args.llm_model or GROQ_DEFAULT_MODEL
+            inner = GroqBackend(model=model, seed=cfg.seed)
         else:
             model = args.llm_model or DEFAULT_MODEL
             inner = AnthropicBackend(model=model)
@@ -209,10 +213,12 @@ def main() -> None:
                      help="First study week (default 2015-02-18, the start of GDELT news). Earlier weeks need "
                           "earlier price and weather data; news features are left missing before 2015")
     run.add_argument("--llm", action="store_true", help="Use an LLM for agent reasoning (see --llm-backend)")
-    run.add_argument("--llm-backend", default="anthropic", choices=["anthropic", "ollama"],
-                     help="anthropic: Claude API (paid, needs a key); ollama: free local model")
+    run.add_argument("--llm-backend", default="anthropic", choices=["anthropic", "groq", "ollama"],
+                     help="anthropic: Claude API (paid, needs a key); groq: hosted open models (free tier, "
+                          "needs GROQ_API_KEY); ollama: free local model")
     run.add_argument("--llm-model", default=None,
-                     help="Model name; defaults to claude-opus-5-5 (anthropic) or qwen2.5:3b (ollama)")
+                     help="Model name; defaults to claude-opus-5-5 (anthropic), openai/gpt-oss-120b (groq) "
+                          "or qwen2.5:3b (ollama)")
     run.add_argument("--llm-max-calls", type=int, default=200)
     run.add_argument("--seed", type=int, default=42)
     run.add_argument("--quick", action="store_true", help="Fewer bootstrap samples and rules")
