@@ -102,6 +102,22 @@ Optional flags:
 | `--llm-model NAME` | Override the backend's default model |
 | `--rule threshold\|percentile\|either` | Primary spike rule |
 
+## Rerun from saved LLM answers
+
+`--llm-offline` replays the answers saved in `<out>/llm_cache` and makes no calls (no key needed); a week with no saved answer uses the rule-based result. Copy a finished run's `llm_cache` into a new `--out` to try other set-ups for free. LLM scores also have their own columns (`llm_risk`, `llm_single_risk`, `llm_flag`) and sets (`llm_multi`, `llm_single`), apart from the original `multi_agent` and `single_agent` sets, where they replace the rule-based scores.
+
+## Exploratory follow-up (separate scripts)
+
+These change no project file and write to their own folders:
+
+```bash
+python scripts/backup_fetch_districts.py
+python scripts/backup_improve.py --prices data/prices_all.csv --weather data/weather_daily_2004_2025.csv --news data/news_articles.csv --start 2005-01-01 --llm --llm-backend gemini --llm-offline --llm-max-calls 6000 --out outputs/backup_improve
+python scripts/backup_adjuster.py --run outputs/all_2005_llm_sep
+```
+
+The first downloads producing-district prices from CEDA into `data/district_prices.csv`. The second adds district-price features and the LLM's confidence and discounted claims as extra sets (`bk_district`, `bk_district_news`, `bk_llm_rich`, `bk_all`); copy the full run's `llm_cache` into `outputs/backup_improve` first. The third tests the LLM's risk as an adjustment to the classifier's score. Result: district prices raised 4-week PR-AUC to 0.59 (0.56 on 2023); more LLM output did not help.
+
 ## Outputs
 
 `report.md` is the place to start. It links the two charts and summarises the CSVs: `positive_counts`, `metrics`, `coverage`, `joint_coverage`, `alert_grades`, `sensitivity`, `per_commodity`, `models`, `predictions`, `coverage_log`, plus `latest_alerts.json` with rationales.
