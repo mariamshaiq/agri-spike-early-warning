@@ -55,22 +55,24 @@ def _build(args, cfg: Config):
     if args.llm:
         from .llm import (DEFAULT_MODEL, GEMINI_DEFAULT_MODEL, GROQ_DEFAULT_MODEL, MISTRAL_DEFAULT_MODEL,
                           OLLAMA_DEFAULT_MODEL, AnthropicBackend, CachedBackend, GeminiBackend, GroqBackend,
-                          MistralBackend, OllamaBackend)
+                          MistralBackend, OfflineBackend, OllamaBackend)
 
-        if args.llm_backend == "gemini":
-            model = args.llm_model or GEMINI_DEFAULT_MODEL
+        defaults = {"gemini": GEMINI_DEFAULT_MODEL, "mistral": MISTRAL_DEFAULT_MODEL, "ollama": OLLAMA_DEFAULT_MODEL,
+                    "groq": GROQ_DEFAULT_MODEL, "anthropic": DEFAULT_MODEL}
+        model = args.llm_model or defaults[args.llm_backend]
+        if args.llm_offline:
+            # Replay answers saved in <out>/llm_cache only: no calls and no key. A week with no
+            # saved answer falls back to the rule-based result, as a failed call would.
+            inner = OfflineBackend()
+        elif args.llm_backend == "gemini":
             inner = GeminiBackend(model=model, seed=cfg.seed)
         elif args.llm_backend == "mistral":
-            model = args.llm_model or MISTRAL_DEFAULT_MODEL
             inner = MistralBackend(model=model, seed=cfg.seed)
         elif args.llm_backend == "ollama":
-            model = args.llm_model or OLLAMA_DEFAULT_MODEL
             inner = OllamaBackend(model=model, seed=cfg.seed)
         elif args.llm_backend == "groq":
-            model = args.llm_model or GROQ_DEFAULT_MODEL
             inner = GroqBackend(model=model, seed=cfg.seed)
         else:
-            model = args.llm_model or DEFAULT_MODEL
             inner = AnthropicBackend(model=model)
         backend = CachedBackend(inner, Path(args.out) / "llm_cache", f"{args.llm_backend}:{model}")
         mode = f"LLM ({args.llm_backend}: {model}) on up to {cfg.llm_max_calls} calls, rule-based otherwise"
@@ -242,6 +244,8 @@ def main() -> None:
                      help="Model name; defaults to claude-opus-5-5 (anthropic), openai/gpt-oss-120b (groq) "
                           "or qwen2.5:3b (ollama)")
     run.add_argument("--llm-max-calls", type=int, default=200)
+    run.add_argument("--llm-offline", action="store_true",
+                     help="Use only LLM answers already saved in <out>/llm_cache; make no calls and need no key")
     run.add_argument("--seed", type=int, default=42)
     run.add_argument("--quick", action="store_true", help="Fewer bootstrap samples and rules")
     run.add_argument("--out", default="outputs/run")

@@ -158,7 +158,8 @@ def build_agent_features(df: pd.DataFrame, backend: LLMBackend | None = None, ma
         reports = [price_agent(row), weather_agent(row), news_agent(row)]
         result = reconcile(reports)
         result.update(price_stance=reports[0].stance, weather_stance=reports[1].stance,
-                      news_stance=reports[2].stance, single_risk=single_agent(reports), llm_used=False)
+                      news_stance=reports[2].stance, single_risk=single_agent(reports), llm_used=False,
+                      llm_risk=np.nan, llm_single_risk=np.nan, llm_flag=0.0)
         reports_by_row.append(reports)
         results.append(result)
 
@@ -176,10 +177,15 @@ def build_agent_features(df: pd.DataFrame, backend: LLMBackend | None = None, ma
             multi = backend.complete_json(MULTI_SYSTEM, _llm_payload(row, reports, False), VERDICT_SCHEMA)
             single = backend.complete_json(SINGLE_SYSTEM, _llm_payload(row, reports, True), VERDICT_SCHEMA)
             risk = _unit((multi or {}).get("risk_score"))
+            # agent_risk / single_risk take the LLM's value (the original design, one column
+            # mixing LLM and rule-based scores). llm_risk / llm_single_risk keep the LLM's own
+            # scores apart, NaN where it gave none, with llm_flag marking the weeks it judged:
+            # the LLM scores sit lower than the rules', so a shared column mixes two scales.
             if risk is not None:
-                results[i].update(agent_risk=risk, rationale=str(multi.get("rationale", "")), llm_used=True)
+                results[i].update(agent_risk=risk, rationale=str(multi.get("rationale", "")), llm_used=True,
+                                  llm_risk=risk, llm_flag=1.0)
             single_risk = _unit((single or {}).get("risk_score"))
             if single_risk is not None:
-                results[i]["single_risk"] = single_risk
+                results[i].update(single_risk=single_risk, llm_single_risk=single_risk, llm_flag=1.0)
 
     return pd.concat([df.reset_index(drop=True), pd.DataFrame(results)], axis=1)

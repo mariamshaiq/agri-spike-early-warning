@@ -311,6 +311,31 @@ def test_llm_failure_falls_back_to_rules(answer):
     assert out["agent_risk"].iloc[0] == pytest.approx(rule["agent_risk"].iloc[0])
 
 
+def test_llm_scores_also_get_their_own_columns_and_feature_sets():
+    rows = [_row(event_flood_sources=2, week=pd.Timestamp("2024-06-02") + pd.Timedelta(weeks=i)) for i in range(4)]
+    fake = FakeLLM({"risk_score": 0.3, "confidence": 1, "rationale": "r", "discounted_claims": []})
+    out = agents.build_agent_features(_frame_of(rows), fake, max_calls=4)  # 2 of 4 weeks judged
+    judged = out["llm_used"]
+    assert judged.sum() == 2
+    assert out.loc[judged, "llm_risk"].eq(0.3).all() and out.loc[~judged, "llm_risk"].isna().all()
+    assert out.loc[judged, "llm_flag"].eq(1.0).all() and out.loc[~judged, "llm_flag"].eq(0.0).all()
+    rule = agents.build_agent_features(_frame_of(rows))
+    assert out.loc[~judged, "agent_risk"].tolist() == pytest.approx(rule.loc[~judged, "agent_risk"].tolist())
+    out["article_count"] = 3.0
+    sets = ft.feature_sets(out.assign(rain_anom=0.0))
+    assert sets["llm_multi"][-2:] == ["llm_risk", "llm_flag"] and sets["llm_single"][-2:] == ["llm_single_risk", "llm_flag"]
+    assert "agent_risk" not in sets["llm_multi"] and "llm_risk" not in sets["multi_agent"]
+    assert "llm_multi" not in ft.feature_sets(rule.assign(rain_anom=0.0, article_count=3.0))  # no LLM, no LLM sets
+
+
+def test_offline_backend_replays_saved_answers_only(tmp_path):
+    saved = llm.CachedBackend(FakeLLM({"risk_score": 0.6}), tmp_path, "gemini:m")
+    saved.complete_json("s", "u", {})
+    offline = llm.CachedBackend(llm.OfflineBackend(), tmp_path, "gemini:m")
+    assert offline.complete_json("s", "u", {}) == {"risk_score": 0.6}
+    assert offline.complete_json("s", "never asked", {}) is None and offline.failures == 1
+
+
 def test_llm_risk_out_of_range_is_clipped():
     out = agents.build_agent_features(_frame_of([_row(event_flood_sources=2)]),
                                       FakeLLM({"risk_score": 7, "rationale": "x"}), max_calls=2)

@@ -234,6 +234,13 @@ class GroqBackend:
 
 _UNREADABLE = object()  # marker: the service answered, but not with parseable JSON
 
+
+class OfflineBackend:
+    """Makes no calls: behind a CachedBackend it replays saved answers only (--llm-offline)."""
+
+    def complete_json(self, system: str, user: str, schema: dict) -> dict | None:
+        return None
+
 GEMINI_DEFAULT_MODEL = "gemini-3.1-flash-lite"
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 

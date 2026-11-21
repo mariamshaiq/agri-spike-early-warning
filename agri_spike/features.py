@@ -138,6 +138,11 @@ def feature_sets(df: pd.DataFrame) -> dict[str, list[str]]:
         if "agent_risk" in df:
             sets["single_agent"] = current + SINGLE_AGENT_FEATURES
             sets["multi_agent"] = current + AGENT_FEATURES
+        # The LLM's scores in their own columns, on news features alone: no rule-based agent
+        # features beside them, and a flag for the weeks the LLM judged.
+        if "llm_risk" in df and df["llm_risk"].notna().any():
+            sets["llm_single"] = current + ["llm_single_risk", "llm_flag"]
+            sets["llm_multi"] = current + ["llm_risk", "llm_flag"]
     return sets
 
 
