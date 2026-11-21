@@ -399,6 +399,27 @@ def test_gemini_backend_uses_native_api_and_stops_at_the_daily_quota(monkeypatch
         llm.GeminiBackend().complete_json("s", "u", llm.VERDICT_SCHEMA)
 
 
+def test_unreadable_answer_retries_with_next_seed_and_busy_service_is_waited_out(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "gk")
+    good = {"risk_score": 0.3, "confidence": 0.6, "rationale": "ok", "discounted_claims": []}
+    gem = lambda text: _GroqReply(200, {"candidates": [{"content": {"parts": [{"text": text}]}}]})
+    busy = _GroqReply(503, {"error": {"code": 503, "status": "UNAVAILABLE", "message": "high demand"}})
+    replies = [busy, gem('{"rationale": "cut off \\u12'), gem(json.dumps(good))]
+    seeds = []
+    import requests
+    import time
+    monkeypatch.setattr(requests, "post", lambda url, json, headers, timeout:
+                        seeds.append(json["generationConfig"]["seed"]) or replies.pop(0))
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+    backend = llm.GeminiBackend()
+    assert backend.complete_json("s", "u", llm.VERDICT_SCHEMA)["risk_score"] == 0.3
+    assert seeds == [42, 42, 43]  # busy -> same seed again; unreadable -> next seed
+    assert backend.seed == 42     # the seed is restored for the next week
+    # Still unreadable with the next seed: give up on this week (it falls back to the rules).
+    monkeypatch.setattr(requests, "post", lambda *a, **k: gem('{"rationale": "broken'))
+    assert backend.complete_json("s", "u", llm.VERDICT_SCHEMA) is None
+
+
 def test_mistral_backend_spaces_calls_and_sends_its_own_parameters(monkeypatch):
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     with pytest.raises(RuntimeError, match="MISTRAL_API_KEY"):

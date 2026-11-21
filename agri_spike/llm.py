@@ -174,6 +174,20 @@ class GroqBackend:
         return float(r.headers.get("retry-after", 10 * (attempt + 1)))
 
     def complete_json(self, system: str, user: str, schema: dict) -> dict | None:
+        """One answer. At temperature 0 a fixed seed repeats the same broken output, so an
+        unreadable answer is retried once with the next seed. The seed is not part of the
+        cache key, so answers cached before this retry existed stay valid."""
+        result = self._complete_once(system, user, schema)
+        if result is _UNREADABLE:
+            base = self.seed
+            self.seed = base + 1
+            try:
+                result = self._complete_once(system, user, schema)
+            finally:
+                self.seed = base
+        return None if result is _UNREADABLE else result
+
+    def _complete_once(self, system: str, user: str, schema: dict):
         import time
 
         requests, name = self._requests, self.NAME
@@ -196,6 +210,12 @@ class GroqBackend:
                 log.info("%s rate limit; waiting %.0f s", name, wait)
                 time.sleep(wait)
                 continue
+            if r.status_code in (500, 502, 503, 504) and attempt < self.MAX_ATTEMPTS - 1:
+                # The service is busy ("high demand"): wait and try again instead of skipping the week.
+                wait = min(self._retry_after(r, attempt), self.max_wait)
+                log.info("%s busy (%s); waiting %.0f s", name, r.status_code, wait)
+                time.sleep(wait)
+                continue
             break
         if r.status_code in (401, 403):
             raise RuntimeError(f"{name} rejected the API key ({r.status_code}). Check {self.KEY_ENV}.")
@@ -207,10 +227,12 @@ class GroqBackend:
         try:
             result = json.loads(self._content(r.json()))
         except (KeyError, IndexError, TypeError, ValueError) as exc:
-            log.warning("%s returned unreadable JSON: %s", name, exc)
-            return None
+            log.warning("%s returned unreadable JSON (seed %s): %s", name, self.seed, exc)
+            return _UNREADABLE
         return _validated(result, schema)
 
+
+_UNREADABLE = object()  # marker: the service answered, but not with parseable JSON
 
 GEMINI_DEFAULT_MODEL = "gemini-3.1-flash-lite"
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
