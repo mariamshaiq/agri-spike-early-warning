@@ -142,7 +142,10 @@ class GroqBackend:
         import requests
 
         self._requests = requests
-        self.key = os.environ.get(self.KEY_ENV, "").strip().strip('"').strip()
+        import re
+
+        # Keys copied from a web page can carry invisible characters (e.g. zero-width spaces).
+        self.key = re.sub(r"[^\x21-\x7E]", "", os.environ.get(self.KEY_ENV, "")).strip('"')
         if not self.key:
             raise RuntimeError(f"{self.KEY_ENV} is not set. Create a key at {self.KEY_PAGE}, then in "
                                f"PowerShell run:  $env:{self.KEY_ENV} = \"<your key>\"")
@@ -325,12 +328,14 @@ def _validated(result, schema: dict) -> dict | None:
         log.warning("LLM answer is missing required fields")
         return None
     for key in ("risk_score", "confidence"):
+        if key not in result:
+            continue  # schemas without these fields (e.g. the ReAct step schema)
         try:
             result[key] = min(1.0, max(0.0, float(result[key])))
         except (TypeError, ValueError):
             log.warning("LLM answer has a non-numeric %s", key)
             return None
-    if not isinstance(result.get("discounted_claims"), list):
+    if "discounted_claims" in schema.get("properties", {}) and not isinstance(result.get("discounted_claims"), list):
         result["discounted_claims"] = []
     return result
 

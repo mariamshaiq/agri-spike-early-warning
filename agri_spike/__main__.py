@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 from dataclasses import replace
 from pathlib import Path
@@ -217,6 +218,69 @@ def cmd_convert_gkg(args) -> None:
     print(f"{len(articles)} articles written to {args.out}")
 
 
+def cmd_agents_run(args) -> None:
+    from .agentic.runner import make_backend, run, select_weeks
+    from .agentic.store import DataStore
+
+    out = Path(args.out)
+    store = DataStore(args.prices, args.weather, args.news, args.predictions, args.district_prices, args.policy,
+                      feature_set=args.feature_set, blind=not args.show_dates, mask_crops=args.mask_crops)
+    commodities = [c.strip() for c in args.commodities.split(",") if c.strip()]
+    years = [int(y) for y in args.years.split(",") if y.strip()] if args.years else None
+    weeks = select_weeks(store, args.splits.split(","), commodities, args.horizon, years, args.only_flagged, args.limit,
+                         args.sample, args.seed)
+    backend, label = make_backend(args.backend, args.model, out, args.seed, args.offline)
+    log.info("agents: %s; systems: %s; %d crop-weeks", label, args.systems, len(weeks))
+    budgets = {"specialist": args.specialist_calls, "followup": args.followup_calls,
+               "coordinator": args.coordinator_calls, "single": args.single_calls}
+    d = run(store, backend, out, weeks, args.horizon, args.systems.split(","), budgets, args.retry_failed)
+    (out / "run_config.json").write_text(json.dumps({**vars(args), "backend_label": label}, indent=1, default=str))
+    log.info("LLM calls this session: %d new, %d cached, %d failed", getattr(backend, "misses", 0),
+             getattr(backend, "hits", 0), getattr(backend, "failures", 0))
+    print(f"Decisions: {out / 'decisions.csv'} ({len(d)} rows). Trajectories: {out / 'trajectories.jsonl'}")
+    print(f"Next: python -m agri_spike agents-eval --run {out} --predictions {args.predictions}")
+
+
+def cmd_agents_eval(args) -> None:
+    from .agentic.evaluate import evaluate
+
+    run_dir = Path(args.run)
+    r = evaluate(str(run_dir / "decisions.csv"), args.predictions, str(run_dir), boot=args.boot)
+    if r["skill"]["spike_weeks"].max() == 0:
+        log.warning("None of the judged weeks was followed by a spike, so PR-AUC is undefined. Run more weeks.")
+    with pd.option_context("display.width", 160, "display.max_columns", 20):
+        print(r["skill"].to_string(index=False))
+        print()
+        print(r["comparisons"].to_string(index=False))
+    print(f"\nFull report: {run_dir / 'agent_report.md'}")
+
+
+def cmd_agents_trace(args) -> None:
+    """Print one crop-week's full trajectory: every thought, tool call and observation."""
+    path = Path(args.run) / "trajectories.jsonl"
+    found = False
+    with path.open(encoding="utf-8") as f:
+        for line in f:
+            rec = json.loads(line)
+            if rec["week"] != args.week or rec["commodity"] != args.commodity or rec["system"] != args.system:
+                continue
+            found = True
+            d = rec["decision"]
+            print(f"{rec['commodity']} week {rec['week']} [{rec['system']}]: classifier {d.get('classifier_alert')} -> "
+                  f"{d.get('applied_action')} -> {d.get('final_alert')} (risk {d.get('risk_score')})")
+            print(f"Rationale: {d.get('rationale')}\n")
+            for t in rec["trajectories"]:
+                print(f"=== {t['agent']} ({t['llm_calls']} LLM calls{', FAILED' if t['failed'] else ''})")
+                for i, s in enumerate(t["steps"], 1):
+                    print(f"[{i}] Thought: {s['thought']}")
+                    print(f"    Action: {s['action']} {s['action_input']}")
+                    if s["observation"]:
+                        print(f"    Observation: {s['observation'][:args.chars]}")
+                print(f"    Final: {json.dumps(t['final'], ensure_ascii=False)}\n")
+    if not found:
+        raise SystemExit(f"No trajectory for {args.commodity} {args.week} [{args.system}] in {path}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="agri_spike", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -291,6 +355,51 @@ def main() -> None:
     convert.add_argument("export")
     convert.add_argument("--out", default="data/gkg_articles.csv")
     convert.set_defaults(func=cmd_convert_gkg)
+
+    ag = sub.add_parser("agents-run", help="Run the tool-using multi-agent system (and single-agent baseline)")
+    ag.add_argument("--prices", required=True)
+    ag.add_argument("--weather")
+    ag.add_argument("--news")
+    ag.add_argument("--predictions", required=True, help="predictions.csv from a pipeline run (the classifier the agents act on)")
+    ag.add_argument("--feature-set", default="price_weather", help="Which classifier in the predictions file")
+    ag.add_argument("--district-prices", default="data/district_prices.csv")
+    ag.add_argument("--policy", default="agent_data/policy_notices.csv")
+    ag.add_argument("--backend", default="gemini", choices=["gemini", "groq", "mistral", "anthropic", "ollama", "scripted"])
+    ag.add_argument("--model", default=None)
+    ag.add_argument("--offline", action="store_true", help="Replay cached answers only; no calls, no key")
+    ag.add_argument("--systems", default="multi,single")
+    ag.add_argument("--splits", default="test")
+    ag.add_argument("--years", default="", help="e.g. 2024,2025 (default: all years in the splits)")
+    ag.add_argument("--commodities", default="onion,potato")
+    ag.add_argument("--horizon", type=int, default=4)
+    ag.add_argument("--only-flagged", action="store_true", help="Skip weeks the classifier graded LOW")
+    ag.add_argument("--limit", type=int, default=0, help="First N crop-weeks only (0 = all)")
+    ag.add_argument("--sample", type=int, default=0, help="Seeded random sample of N crop-weeks (0 = all)")
+    ag.add_argument("--specialist-calls", type=int, default=3, help="Tool budget per specialist")
+    ag.add_argument("--coordinator-calls", type=int, default=2, help="Follow-up questions the coordinator may ask")
+    ag.add_argument("--followup-calls", type=int, default=2, help="Tool budget per follow-up answer")
+    ag.add_argument("--single-calls", type=int, default=9, help="Tool budget of the single agent")
+    ag.add_argument("--show-dates", action="store_true", help="Show real dates to agents (default: withheld)")
+    ag.add_argument("--mask-crops", action="store_true",
+                    help="Hide crop names in headlines and notices (memorisation ablation)")
+    ag.add_argument("--retry-failed", action="store_true", help="Rerun crop-weeks whose agents failed")
+    ag.add_argument("--seed", type=int, default=42)
+    ag.add_argument("--out", default="outputs/agents")
+    ag.set_defaults(func=cmd_agents_run)
+
+    ev = sub.add_parser("agents-eval", help="Score an agents-run against the classifier on the same weeks")
+    ev.add_argument("--run", required=True, help="The --out folder of agents-run")
+    ev.add_argument("--predictions", required=True)
+    ev.add_argument("--boot", type=int, default=1000)
+    ev.set_defaults(func=cmd_agents_eval)
+
+    tr = sub.add_parser("agents-trace", help="Print one crop-week's trajectory (thoughts, tool calls, observations)")
+    tr.add_argument("--run", required=True)
+    tr.add_argument("--week", required=True, help="Sunday that closes the week, e.g. 2024-05-19")
+    tr.add_argument("--commodity", required=True)
+    tr.add_argument("--system", default="multi", choices=["multi", "single"])
+    tr.add_argument("--chars", type=int, default=400, help="Characters of each observation to print")
+    tr.set_defaults(func=cmd_agents_trace)
 
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
